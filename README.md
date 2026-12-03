@@ -486,6 +486,9 @@ Traditional tools where you write numbered migration files manually.
 # Build
 cargo build
 
+# Build the Kubernetes operator
+cargo build -p pgmold-operator
+
 # Test
 cargo test
 
