@@ -5,5 +5,5 @@ CREATE OPERATOR public.#=# (
     FUNCTION = public.factory_rehearsal_eq,
     LEFTARG = integer,
     RIGHTARG = integer,
-    COMMUTATOR = "public".#=#
+    COMMUTATOR = OPERATOR("public".#=#)
 );
