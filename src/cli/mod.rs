@@ -298,7 +298,7 @@ enum Commands {
         /// Allow a plan that drops and adds columns on the same table in the same run. This shape is either an unrelated drop and add, or a rename pgmold cannot express, and pgmold cannot tell which.
         #[arg(long)]
         allow_drop_add_pair: bool,
-        /// Validate migration against a temporary database before applying (e.g., db:postgres://localhost:5433/tempdb)
+        /// Validate migration against a temporary database before applying (e.g., db:postgres://localhost:5433/tempdb). Source rows are not copied; successful validation does not guarantee the migration will work on existing source rows.
         #[arg(long)]
         validate: Option<String>,
     },
