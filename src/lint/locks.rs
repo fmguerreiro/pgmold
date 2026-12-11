@@ -392,7 +392,45 @@ pub fn detect_lock_hazards(ops: &[MigrationOp]) -> Vec<LockWarning> {
                     message,
                 });
             }
-            _ => {}
+            MigrationOp::CreateSchema(_)
+            | MigrationOp::DropSchema(_)
+            | MigrationOp::CreateExtension(_)
+            | MigrationOp::DropExtension(_)
+            | MigrationOp::AlterExtensionSetSchema { .. }
+            | MigrationOp::CreateServer(_)
+            | MigrationOp::DropServer(_)
+            | MigrationOp::AlterServer { .. }
+            | MigrationOp::CreateEnum(_)
+            | MigrationOp::DropEnum(_)
+            | MigrationOp::AddEnumValue { .. }
+            | MigrationOp::CreateDomain(_)
+            | MigrationOp::DropDomain(_)
+            | MigrationOp::AlterDomain { .. }
+            | MigrationOp::CreateTable(_)
+            | MigrationOp::CreatePartition(_)
+            | MigrationOp::DropPartition(_)
+            | MigrationOp::AddColumn { .. }
+            | MigrationOp::AlterColumn { .. }
+            | MigrationOp::CreateFunction(_)
+            | MigrationOp::DropFunction { .. }
+            | MigrationOp::AlterFunction { .. }
+            | MigrationOp::CreateAggregate(_)
+            | MigrationOp::DropAggregate { .. }
+            | MigrationOp::CreateOperator(_)
+            | MigrationOp::DropOperator { .. }
+            | MigrationOp::CreateView(_)
+            | MigrationOp::CreateSequence(_)
+            | MigrationOp::AlterOwner { .. }
+            | MigrationOp::BackfillHint { .. }
+            | MigrationOp::SetColumnNotNull { .. }
+            | MigrationOp::GrantPrivileges { .. }
+            | MigrationOp::RevokePrivileges { .. }
+            | MigrationOp::AlterDefaultPrivileges { .. }
+            | MigrationOp::SetComment { .. }
+            | MigrationOp::CreateVersionSchema { .. }
+            | MigrationOp::DropVersionSchema { .. }
+            | MigrationOp::CreateVersionView { .. }
+            | MigrationOp::DropVersionView { .. } => {}
         }
     }
 
