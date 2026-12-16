@@ -65,6 +65,27 @@ pub fn lint_migration_plan(ops: &[MigrationOp], options: &LintOptions) -> Vec<Li
     results
 }
 
+pub fn lint_required_column_additions(
+    ops: &[MigrationOp],
+) -> impl Iterator<Item = LintResult> + '_ {
+    ops.iter()
+        .filter_map(|op| match op {
+            MigrationOp::AddColumn { table, column }
+                if !column.nullable && column.default.is_none() && column.generated.is_none() =>
+            {
+                Some(LintResult {
+                    rule: "warn_add_required_column_without_default",
+                    severity: LintSeverity::Warning,
+                    message: format!(
+                        "Adding NOT NULL column {table}.{} without a default can fail if the table has rows. Add it as nullable, backfill it, then SET NOT NULL.",
+                        column.name
+                    ),
+                })
+            }
+            _ => None,
+        })
+}
+
 /// Warns for every declared identifier in the source schema whose byte length
 /// exceeds PostgreSQL's NAMEDATALEN-1 (63 bytes). PostgreSQL silently truncates
 /// such identifiers at creation time; pgmold mirrors that truncation so plans
@@ -1291,6 +1312,31 @@ mod tests {
             comment: None,
             generated: None,
         }
+    }
+
+    #[test]
+    fn required_column_additions_warn_only_without_default_or_generated_value() {
+        let table = QualifiedName::new("public", "users");
+        let required = example_column("email");
+        let mut nullable = example_column("optional");
+        nullable.nullable = true;
+        let mut defaulted = example_column("defaulted");
+        defaulted.default = Some("'value'".to_string());
+        let mut generated = example_column("generated");
+        generated.generated = Some("id::text".to_string());
+        let ops: Vec<_> = [required, nullable, defaulted, generated]
+            .into_iter()
+            .map(|column| MigrationOp::AddColumn {
+                table: table.clone(),
+                column,
+            })
+            .collect();
+
+        let warnings: Vec<_> = lint_required_column_additions(&ops).collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].rule, "warn_add_required_column_without_default");
+        assert_eq!(warnings[0].severity, LintSeverity::Warning);
+        assert!(warnings[0].message.contains("public.users.email"));
     }
 
     #[test]
