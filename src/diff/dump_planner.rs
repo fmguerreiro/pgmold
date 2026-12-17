@@ -61,6 +61,9 @@ pub(crate) fn plan_dump(ops: Vec<MigrationOp>) -> Vec<MigrationOp> {
             | MigrationOp::AlterDomain { .. }
             | MigrationOp::DropTable(_)
             | MigrationOp::DropPartition(_)
+            | MigrationOp::RenameTable { .. }
+            | MigrationOp::RenameColumn { .. }
+            | MigrationOp::RenameIndex { .. }
             | MigrationOp::DetachPartition(_)
             | MigrationOp::AttachPartition(_)
             | MigrationOp::AddColumn { .. }

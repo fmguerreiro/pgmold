@@ -262,6 +262,13 @@ pub fn filter_schema(schema: &Schema, filter: &Filter) -> Schema {
         strip_grants_from_values(&mut schemas);
     }
 
+    let mut partitions = filter_field(&schema.partitions, filter, ObjectType::Partitions);
+    if !filter.should_include_type(ObjectType::Indexes) {
+        for partition in partitions.values_mut() {
+            partition.indexes.clear();
+        }
+    }
+
     let mut filtered = Schema {
         schemas,
         extensions: filter_field(&schema.extensions, filter, ObjectType::Extensions),
@@ -284,7 +291,7 @@ pub fn filter_schema(schema: &Schema, filter: &Filter) -> Schema {
         views,
         triggers: filter_field(&schema.triggers, filter, ObjectType::Triggers),
         sequences,
-        partitions: filter_field(&schema.partitions, filter, ObjectType::Partitions),
+        partitions,
         pending_policies: Vec::new(),
         pending_rules: Vec::new(),
         pending_owners: Vec::new(),
@@ -309,15 +316,42 @@ pub fn filter_schema(schema: &Schema, filter: &Filter) -> Schema {
 
 pub fn exclude_unmanaged_partitions(current: &Schema, target: &Schema) -> Schema {
     let mut result = current.clone();
-    result.partitions.retain(|key, partition| {
-        let parent_key = format!("{}.{}", partition.parent_schema, partition.parent_name);
-        if target.tables.contains_key(&parent_key) {
-            target.partitions.contains_key(key)
-        } else {
-            true
-        }
-    });
+    retain_managed_partitions(&mut result, target, |_, _| None);
     result
+}
+
+pub(crate) fn retain_managed_partitions<'a>(
+    current: &mut Schema,
+    target: &Schema,
+    renamed_parent: impl Fn(&str, &str) -> Option<&'a str>,
+) {
+    let unmanaged: Vec<_> = current
+        .partitions
+        .iter()
+        .filter_map(|(key, partition)| {
+            if target.partitions.contains_key(key) {
+                return None;
+            }
+            let mut ancestor = partition;
+            loop {
+                let schema = &ancestor.parent_schema;
+                let name = &ancestor.parent_name;
+                let parent_key = crate::model::qualified_name(schema, name);
+                match current.partitions.get(&parent_key) {
+                    Some(parent) => ancestor = parent,
+                    None => {
+                        let root = renamed_parent(schema, name)
+                            .map(|renamed| crate::model::qualified_name(schema, renamed))
+                            .unwrap_or(parent_key);
+                        return target.tables.contains_key(&root).then(|| key.clone());
+                    }
+                }
+            }
+        })
+        .collect();
+    for key in unmanaged {
+        current.partitions.remove(&key);
+    }
 }
 
 pub fn filter_by_target_schemas(schema: &Schema, target_schemas: &[String]) -> Schema {

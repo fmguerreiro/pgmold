@@ -283,6 +283,11 @@ impl OpKey {
             MigrationOp::AlterDomain { name, .. } => OpKey::AlterDomain(name.clone()),
             MigrationOp::CreateTable(t) => OpKey::CreateTable(qualified_name(&t.schema, &t.name)),
             MigrationOp::DropTable(name) => OpKey::DropTable(name.clone()),
+            MigrationOp::RenameTable { .. }
+            | MigrationOp::RenameColumn { .. }
+            | MigrationOp::RenameIndex { .. } => {
+                unreachable!("renames precede the dependency graph")
+            }
             MigrationOp::CreatePartition(p) => {
                 OpKey::CreatePartition(qualified_name(&p.schema, &p.name))
             }

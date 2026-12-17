@@ -4,12 +4,16 @@ mod grants;
 mod objects;
 mod op_key;
 pub mod planner;
+mod rename_references;
+mod renames;
 mod table_elements;
 mod types;
 
 use std::collections::HashSet;
 
-use crate::model::{QualifiedName, Schema};
+use crate::model::{QualifiedName, Schema, Table};
+pub use renames::Rename;
+pub(crate) use renames::{diff_with_renames, validate_rename_destinations};
 pub use types::{
     ColumnChanges, CommentObjectType, DiffOptions, DomainChanges, EnumValuePosition,
     GrantObjectKind, MigrationOp, OwnerObjectKind, PolicyChanges, SequenceChanges,
@@ -31,6 +35,19 @@ use table_elements::{
     diff_check_constraints, diff_columns, diff_exclusion_constraints, diff_force_rls,
     diff_foreign_keys, diff_indexes, diff_policies, diff_primary_keys, diff_rls, diff_rules,
 };
+
+fn diff_table_elements(from_table: &Table, to_table: &Table, ops: &mut Vec<MigrationOp>) {
+    ops.extend(diff_columns(from_table, to_table));
+    ops.extend(diff_primary_keys(from_table, to_table));
+    ops.extend(diff_indexes(from_table, to_table));
+    ops.extend(diff_foreign_keys(from_table, to_table));
+    ops.extend(diff_check_constraints(from_table, to_table));
+    ops.extend(diff_exclusion_constraints(from_table, to_table));
+    ops.extend(diff_rls(from_table, to_table));
+    ops.extend(diff_force_rls(from_table, to_table));
+    ops.extend(diff_policies(from_table, to_table));
+    ops.extend(diff_rules(from_table, to_table));
+}
 
 pub fn compute_diff(from: &Schema, to: &Schema) -> Vec<MigrationOp> {
     compute_diff_with_flags(from, to, false, false, &HashSet::new())
@@ -67,16 +84,7 @@ pub fn compute_diff_with_flags(
 
     for (name, to_table) in &to.tables {
         if let Some(from_table) = from.tables.get(name) {
-            ops.extend(diff_columns(from_table, to_table));
-            ops.extend(diff_primary_keys(from_table, to_table));
-            ops.extend(diff_indexes(from_table, to_table));
-            ops.extend(diff_foreign_keys(from_table, to_table));
-            ops.extend(diff_check_constraints(from_table, to_table));
-            ops.extend(diff_exclusion_constraints(from_table, to_table));
-            ops.extend(diff_rls(from_table, to_table));
-            ops.extend(diff_force_rls(from_table, to_table));
-            ops.extend(diff_policies(from_table, to_table));
-            ops.extend(diff_rules(from_table, to_table));
+            diff_table_elements(from_table, to_table, &mut ops);
         } else {
             if to_table.row_level_security {
                 ops.push(MigrationOp::EnableRls {
