@@ -66,6 +66,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+        with:
+          fallback: none
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
