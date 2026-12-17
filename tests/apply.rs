@@ -423,6 +423,106 @@ async fn apply_bigserial_column_on_new_table_still_works() {
 }
 
 #[tokio::test]
+async fn apply_domain_text_to_integer_rolls_back_and_retries() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    let pool = connection.pool();
+
+    sqlx::raw_sql(
+        r#"
+        CREATE DOMAIN code AS TEXT;
+        CREATE TABLE items (
+            id INT NOT NULL PRIMARY KEY,
+            value code NOT NULL
+        );
+        INSERT INTO items (id, value) VALUES (1, '0042'), (2, 'bad');
+        "#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let target_sql = r#"
+        CREATE DOMAIN code AS INTEGER;
+        CREATE TABLE items (
+            id INT NOT NULL PRIMARY KEY,
+            value code NOT NULL
+        );
+        "#;
+    let target_file = write_sql_temp_file(target_sql);
+    let target_source = target_file.path().to_str().unwrap().to_string();
+    let apply = || {
+        apply_migration(
+            std::slice::from_ref(&target_source),
+            &connection,
+            ApplyOptions {
+                dry_run: false,
+                allow_destructive: true,
+            },
+        )
+    };
+    let column_types = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT a.atttypid::regtype::text, t.typbasetype::regtype::text \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+             WHERE a.attrelid = 'public.items'::regclass AND a.attname = 'value'",
+        )
+        .fetch_one(pool)
+    };
+
+    let error = apply()
+        .await
+        .expect_err("invalid integer text must reject the migration");
+    assert!(
+        error
+            .to_string()
+            .contains("invalid input syntax for type integer"),
+        "expected an invalid integer cast error, got: {error:?}"
+    );
+    assert_eq!(
+        column_types().await.unwrap(),
+        ("code".to_string(), "text".to_string())
+    );
+    let values: Vec<(i32, String)> =
+        sqlx::query_as("SELECT id, value::text FROM items ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        values,
+        vec![(1, "0042".to_string()), (2, "bad".to_string())]
+    );
+
+    sqlx::query("DELETE FROM items WHERE id = 2")
+        .execute(pool)
+        .await
+        .unwrap();
+    apply()
+        .await
+        .expect("valid integer text should migrate after the failed attempt");
+
+    assert_eq!(
+        column_types().await.unwrap(),
+        ("code".to_string(), "integer".to_string())
+    );
+    let value: i32 = sqlx::query_scalar("SELECT value::integer FROM items WHERE id = 1")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(value, 42);
+
+    let schema = introspect_schema(&connection, &["public".to_string()], false)
+        .await
+        .unwrap();
+    let desired = parse_sql_string(target_sql).unwrap();
+    let final_diff = compute_diff(&schema, &desired);
+    assert!(
+        final_diff.is_empty(),
+        "apply should converge, but the remaining diff was: {final_diff:?}"
+    );
+}
+
+#[tokio::test]
 async fn apply_domain_base_type_change_with_dependent_column() {
     let (_container, url) = setup_postgres().await;
     let connection = PgConnection::new(&url).await.unwrap();
