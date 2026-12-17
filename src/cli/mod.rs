@@ -13,7 +13,8 @@ use pgmold::expand_contract::expand_operations;
 use pgmold::filter::{filter_by_target_schemas, filter_schema, Filter, ObjectType};
 use pgmold::lint::locks::{detect_lock_hazards, LockWarning};
 use pgmold::lint::{
-    has_errors, lint_migration_plan, lint_schema, LintOptions, LintResult, LintSeverity,
+    has_errors, lint_migration_plan, lint_required_column_additions, lint_schema, LintOptions,
+    LintResult, LintSeverity,
 };
 use pgmold::migrate::{find_next_migration_number, generate_migration_filename};
 use pgmold::model::Schema;
@@ -30,6 +31,8 @@ struct PlanOutput {
     statements: Vec<String>,
     lock_warnings: Vec<String>,
     identifier_warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    migration_warnings: Vec<String>,
     statement_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     validated: Option<bool>,
@@ -56,6 +59,7 @@ impl PlanOutput {
                 .iter()
                 .map(|w| w.message.clone())
                 .collect(),
+            migration_warnings: Vec::new(),
             validated: validation.map(|v| v.success),
             idempotent: validation.map(|v| v.idempotent),
             residual_ops_count: validation.map(|v| v.residual_ops.len()),
@@ -778,23 +782,28 @@ pub async fn run() -> Result<()> {
             } else {
                 let lock_warnings = detect_lock_hazards(&ops);
                 let identifier_warnings = lint_schema(&filtered_target);
-
                 let sql = generate_sql(&ops);
 
                 if json {
-                    let output = PlanOutput::new(
+                    let mut output = PlanOutput::new(
                         &ops,
                         sql,
                         &lock_warnings,
                         &identifier_warnings,
                         validation_info.as_ref(),
                     );
+                    output.migration_warnings = lint_required_column_additions(&ops)
+                        .map(|warning| warning.message)
+                        .collect();
                     print_json(&output)?;
                 } else {
                     for warning in &lock_warnings {
                         println!("\u{26A0}\u{FE0F}  LOCK WARNING: {}", warning.message);
                     }
-                    for warning in &identifier_warnings {
+                    for warning in identifier_warnings
+                        .into_iter()
+                        .chain(lint_required_column_additions(&ops))
+                    {
                         println!("[WARNING] {}: {}", warning.rule, warning.message);
                     }
 
@@ -1117,6 +1126,7 @@ pub async fn run() -> Result<()> {
             })?;
             let mut results = lint_migration_plan(&ops, &lint_options);
             results.extend(lint_schema(&target));
+            results.extend(lint_required_column_additions(&ops));
 
             let error_count = results
                 .iter()
@@ -1588,6 +1598,7 @@ mod tests {
             json["identifier_warnings"],
             serde_json::json!(["table identifier \"aaaa\" is 64 bytes; PostgreSQL truncates"])
         );
+        assert!(json.get("migration_warnings").is_none());
     }
 
     #[test]
