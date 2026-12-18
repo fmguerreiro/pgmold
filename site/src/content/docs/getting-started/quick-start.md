@@ -40,7 +40,7 @@ Returns exit code 1 if the database has drifted from your schema files. Use this
 
 ## Next steps
 
-- [Multi-file schemas](/guides/multi-file-schemas/) — organize your schema across directories
-- [Filtering](/guides/filtering/) — include/exclude objects by name or type
-- [CI/CD integration](/guides/ci-cd/) — add schema checks to your pipeline
-- [Adopting pgmold](/guides/adopting/) — baseline an existing database
+- [Multi-file schemas](/docs/guides/multi-file-schemas/) — organize your schema across directories
+- [Filtering](/docs/guides/filtering/) — include/exclude objects by name or type
+- [CI/CD integration](/docs/guides/ci-cd/) — add schema checks to your pipeline
+- [Adopting pgmold](/docs/guides/adopting/) — baseline an existing database
