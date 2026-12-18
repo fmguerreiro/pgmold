@@ -20,7 +20,7 @@ ALTER TABLE orders DROP COLUMN entity_id CASCADE;
 
 ### Why pgmold doesn't guess
 
-Heuristic matching ("this dropped column looks like that added column") was considered and rejected. A wrong guess silently destroys data: strictly worse than failing loudly. Until pgmold has an explicit way for you to declare "this is a rename," the safe behavior is to emit drop + add and require `--allow-destructive`.
+Heuristic matching ("this dropped column looks like that added column") was considered and rejected. A wrong guess silently destroys data: strictly worse than failing loudly. Until pgmold has an explicit way for you to declare "this is a rename," it emits drop + add. Applying the drop is blocked by default.
 
 ### How other tools handle this
 
@@ -53,14 +53,13 @@ Views are usually safe to leave alone. PostgreSQL tracks view dependencies by OI
 
 ### Catching unintended renames in CI
 
-To prevent an accidental rename from sneaking through, run CI without `--allow-destructive`. pgmold will refuse the plan, surfacing the drop + add for review:
+Run `pgmold plan` in CI to preview schema changes without applying them:
 
 ```bash
-pgmold plan -s sql:schema/ -d $DATABASE_URL
-# Error: destructive operations present (use --allow-destructive)
+pgmold plan -s sql:schema/ -d "$DATABASE_URL"
 ```
 
-A reviewer who sees `DROP COLUMN entity_id` paired with `ADD COLUMN supplier_id` of the same type in the same diff can recognize the intent and apply the rename manually before merging.
+An ordinary plan can exit successfully even when it contains destructive operations. Do not rely on its exit status to catch them. Review the output for a `DROP COLUMN entity_id` paired with an `ADD COLUMN supplier_id`, and apply the rename manually before merging. The `apply` command blocks destructive operations by default.
 
 ### Future direction
 
