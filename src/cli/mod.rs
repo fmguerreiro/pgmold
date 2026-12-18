@@ -1211,7 +1211,7 @@ pub async fn run() -> Result<()> {
                 println!("Fingerprint: {}", report.expected_fingerprint);
             }
 
-            if !json && report.has_drift {
+            if report.has_drift {
                 std::process::exit(1);
             }
             Ok(())
