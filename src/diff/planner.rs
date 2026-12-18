@@ -1456,7 +1456,28 @@ fn drop_targets_table(other: &OpKey, table: &QualifiedName) -> bool {
     }
 }
 
-pub fn plan_migration_checked(ops: Vec<MigrationOp>) -> Result<Vec<MigrationOp>, PlanError> {
+pub fn plan_migration_checked(mut ops: Vec<MigrationOp>) -> Result<Vec<MigrationOp>, PlanError> {
+    let mut rename_tables = Vec::new();
+    let mut rename_members = Vec::new();
+    // The rest of the plan is computed against the source with its final names.
+    if let Some(start) = ops.iter().position(|op| {
+        matches!(
+            op,
+            MigrationOp::RenameTable { .. }
+                | MigrationOp::RenameColumn { .. }
+                | MigrationOp::RenameIndex { .. }
+        )
+    }) {
+        for op in ops.split_off(start) {
+            match op {
+                MigrationOp::RenameTable { .. } => rename_tables.push(op),
+                MigrationOp::RenameColumn { .. } | MigrationOp::RenameIndex { .. } => {
+                    rename_members.push(op)
+                }
+                _ => ops.push(op),
+            }
+        }
+    }
     let processed_ops = split_sequence_owned_by_ops(ops);
     let processed_ops = split_cyclic_foreign_keys(processed_ops);
 
@@ -1467,7 +1488,13 @@ pub fn plan_migration_checked(ops: Vec<MigrationOp>) -> Result<Vec<MigrationOp>,
     graph.add_type_level_edges();
     graph.add_content_aware_edges();
 
-    graph.topological_sort()
+    let ordered = graph.topological_sort()?;
+    if rename_tables.is_empty() && rename_members.is_empty() {
+        return Ok(ordered);
+    }
+    rename_tables.extend(rename_members);
+    rename_tables.extend(ordered);
+    Ok(rename_tables)
 }
 
 /// Detects cycles in the inline foreign-key graph among `CreateTable` ops and breaks

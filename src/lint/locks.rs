@@ -28,6 +28,33 @@ pub fn detect_lock_hazards(ops: &[MigrationOp]) -> Vec<LockWarning> {
                     message: format!("DROP TABLE acquires ACCESS EXCLUSIVE lock on table {table}"),
                 });
             }
+            MigrationOp::RenameTable { schema, from, .. } => {
+                let table = format!("{schema}.{from}");
+                warnings.push(LockWarning {
+                    operation: "RenameTable".to_string(),
+                    message: format!(
+                        "ALTER TABLE RENAME acquires ACCESS EXCLUSIVE lock on table {table}"
+                    ),
+                    table,
+                    lock_level: LockLevel::AccessExclusive,
+                });
+            }
+            MigrationOp::RenameColumn { table, from, .. } => {
+                warnings.push(LockWarning {
+                    operation: "RenameColumn".to_string(),
+                    table: table.to_string(),
+                    lock_level: LockLevel::AccessExclusive,
+                    message: format!("RENAME COLUMN acquires ACCESS EXCLUSIVE lock on table {table} (column {from})"),
+                });
+            }
+            MigrationOp::RenameIndex { table, from, .. } => {
+                warnings.push(LockWarning {
+                    operation: "RenameIndex".to_string(),
+                    table: table.to_string(),
+                    lock_level: LockLevel::ShareUpdateExclusive,
+                    message: format!("ALTER INDEX RENAME acquires SHARE UPDATE EXCLUSIVE lock on index {}.{from}", table.schema),
+                });
+            }
             MigrationOp::DropColumn { table, column } => {
                 warnings.push(LockWarning {
                     operation: "DropColumn".to_string(),

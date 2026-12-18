@@ -1,8 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::diff::{compute_diff_with_flags, planner::plan_migration_checked, MigrationOp};
+use crate::diff::{
+    diff_with_renames, planner::plan_migration_checked, validate_rename_destinations, DiffOptions,
+    MigrationOp, Rename,
+};
 use crate::filter::{filter_by_target_schemas, filter_schema, Filter};
-use crate::model::Schema;
+use crate::lint::LintResult;
+use crate::model::{QualifiedName, Schema};
 use crate::pg::connection::PgConnection;
 use crate::pg::introspect::introspect_schema;
 use crate::provider::load_schema_from_sources;
@@ -15,6 +19,7 @@ use crate::util::{Result, SchemaError};
 #[derive(Debug)]
 pub struct MigrationPlan {
     pub ops: Vec<MigrationOp>,
+    pub rename_warnings: Vec<LintResult>,
     /// The filtered current database schema.
     pub current_schema: Schema,
     /// The filtered target (desired) schema.
@@ -29,6 +34,8 @@ pub struct PlanOptions {
     pub excluded_grant_roles: HashSet<String>,
     pub include_extension_objects: bool,
     pub exclude_unmanaged_partitions: bool,
+    pub renames: Vec<Rename>,
+    pub reverse: bool,
 }
 
 /// Load the desired schema from `schema_sources`, introspect the current
@@ -55,27 +62,115 @@ pub async fn compute_migration_plan(
         options.include_extension_objects,
     )
     .await?;
-    let current_schema = filter_schema(&raw_current, filter);
-    let current_schema = if options.exclude_unmanaged_partitions {
-        crate::filter::exclude_unmanaged_partitions(&current_schema, &target_schema)
-    } else {
-        current_schema
-    };
+    let mut current_schema = filter_schema(&raw_current, filter);
+    if options.exclude_unmanaged_partitions {
+        let renamed: HashMap<_, _> = options
+            .renames
+            .iter()
+            .filter_map(Rename::table_names)
+            .collect();
+        crate::filter::retain_managed_partitions(
+            &mut current_schema,
+            &target_schema,
+            |schema, name| renamed.get(&(schema, name)).copied(),
+        );
+    }
 
-    let ops = plan_migration_checked(compute_diff_with_flags(
+    let diff_options = DiffOptions {
+        manage_ownership: options.manage_ownership,
+        manage_grants: options.manage_grants,
+        excluded_grant_roles: &options.excluded_grant_roles,
+    };
+    let live_relations = if options.renames.is_empty() {
+        None
+    } else {
+        Some(read_rename_namespace(connection, &current_schema, &options.renames).await?)
+    };
+    let (ops, rename_warnings) = diff_with_renames(
         &current_schema,
         &target_schema,
-        options.manage_ownership,
-        options.manage_grants,
-        &options.excluded_grant_roles,
-    ))
-    .map_err(|e| SchemaError::ValidationError(e.to_string()))?;
+        &options.renames,
+        &diff_options,
+        options.reverse,
+        live_relations.as_ref(),
+    )?;
+    if options.reverse {
+        validate_rename_destinations(&raw_target, &ops)?;
+    }
+    let ops =
+        plan_migration_checked(ops).map_err(|e| SchemaError::ValidationError(e.to_string()))?;
 
+    let (current_schema, target_schema) = if options.reverse {
+        (target_schema, current_schema)
+    } else {
+        (current_schema, target_schema)
+    };
     Ok(MigrationPlan {
         ops,
+        rename_warnings,
         current_schema,
         target_schema,
     })
+}
+
+async fn read_rename_namespace(
+    connection: &PgConnection,
+    current: &Schema,
+    renames: &[Rename],
+) -> Result<BTreeMap<QualifiedName, bool>> {
+    let mut names = HashSet::new();
+    let mut renames_columns = false;
+    for rename in renames {
+        let (from, to) = rename.catalog_names();
+        names.insert(from);
+        if let Some(to) = to {
+            names.insert(to);
+        } else {
+            renames_columns = true;
+        }
+    }
+    if renames_columns && !current.views.is_empty() {
+        names.extend(
+            current
+                .partitions
+                .values()
+                .map(|partition| partition.name.as_str()),
+        );
+    }
+    let names: Vec<_> = names.into_iter().collect();
+    // The deparser only omits a schema if this relation is visible on the search path.
+    let rows: Vec<(String, String, Option<bool>)> = sqlx::query_as(
+        "SELECT n.nspname::text, c.relname::text, pg_catalog.pg_table_is_visible(c.oid)
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relname = ANY($1::name[])
+         UNION ALL
+         SELECT n.nspname::text, t.typname::text, NULL
+         FROM pg_catalog.pg_type t
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+         WHERE t.typname = ANY($1::name[])
+           AND t.typrelid = 0
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type base WHERE base.typarray = t.oid)",
+    )
+    .bind(names)
+    .fetch_all(connection.pool())
+    .await
+    .map_err(|e| SchemaError::DatabaseError(format!("Failed to check rename names: {e}")))?;
+    let mut relations = BTreeMap::new();
+    for (schema, name, visible) in rows {
+        if let Some(visible) = visible {
+            relations.insert(QualifiedName { schema, name }, visible);
+        } else if renames
+            .iter()
+            .filter_map(Rename::table_names)
+            .any(|((ns, _), to)| ns == schema && to == name)
+        {
+            return Err(SchemaError::ValidationError(format!(
+                "Invalid rename destination {schema}.{name} is already occupied by a type"
+            )));
+        }
+    }
+    Ok(relations)
 }
 
 #[cfg(test)]
@@ -88,6 +183,7 @@ mod tests {
     fn migration_plan_exposes_ops_and_schemas() {
         let plan = MigrationPlan {
             ops: vec![MigrationOp::DropTable("t".to_string())],
+            rename_warnings: Vec::new(),
             current_schema: Schema::default(),
             target_schema: Schema::default(),
         };

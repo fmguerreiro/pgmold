@@ -114,6 +114,11 @@ pub enum MigrationOp {
     },
     CreateTable(Table),
     DropTable(String),
+    RenameTable {
+        schema: String,
+        from: String,
+        to: String,
+    },
     CreatePartition(Partition),
     DropPartition(String),
     /// Detaches an existing child from its current parent. Carries the `from`
@@ -138,6 +143,11 @@ pub enum MigrationOp {
         column: String,
         changes: ColumnChanges,
     },
+    RenameColumn {
+        table: QualifiedName,
+        from: String,
+        to: String,
+    },
     AddPrimaryKey {
         table: QualifiedName,
         primary_key: PrimaryKey,
@@ -152,6 +162,11 @@ pub enum MigrationOp {
     DropIndex {
         table: QualifiedName,
         index_name: String,
+    },
+    RenameIndex {
+        table: QualifiedName,
+        from: String,
+        to: String,
     },
     DropUniqueConstraint {
         table: QualifiedName,

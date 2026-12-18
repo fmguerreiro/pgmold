@@ -65,7 +65,11 @@ pub(super) fn truncate_referenced_columns(columns: &[Ident]) -> Vec<String> {
 /// entries (e.g. `lower(x)`) are kept verbatim: introspection renders those via
 /// `pg_get_indexdef`, not `attname`.
 pub(super) fn truncate_index_column(column: &IndexColumn) -> String {
-    if let Expr::Identifier(ident) = &column.column.expr {
+    let mut expr = &column.column.expr;
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    if let Expr::Identifier(ident) = expr {
         return truncate_referenced_identifier(&ident.value);
     }
     let mut expr = column.column.expr.clone();
