@@ -32,7 +32,7 @@ pgmold/
 │   ├── lint/          # Safety rules
 │   │   ├── mod.rs          # Lint rules and severity
 │   │   └── locks.rs        # Lock hazard detection
-│   ├── drift/         # Drift detection via fingerprinting
+│   ├── drift/         # Drift detection via schema comparison
 │   ├── baseline/      # Schema export with round-trip validation
 │   ├── dump.rs        # Schema → SQL DDL generation
 │   ├── migrate.rs     # Migration file numbering utilities
