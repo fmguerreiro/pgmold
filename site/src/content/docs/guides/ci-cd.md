@@ -87,4 +87,4 @@ Output:
 }
 ```
 
-Drift detection compares SHA256 fingerprints of normalized schemas. Any difference triggers drift. Exit code is non-zero when drift is detected.
+Use `has_drift` to check for schema drift and `differences` to see what changed. The fingerprints can differ even when no drift is reported.
