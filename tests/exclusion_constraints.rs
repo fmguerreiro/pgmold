@@ -101,6 +101,7 @@ fn diff_produces_drop_exclusion_constraint_when_removed() {
         schema: "public".to_string(),
         name: "bookings".to_string(),
         columns: BTreeMap::new(),
+        column_order: Vec::new(),
         indexes: vec![],
         primary_key: None,
         foreign_keys: vec![],

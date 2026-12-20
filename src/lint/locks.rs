@@ -917,6 +917,7 @@ mod tests {
             schema: "public".to_string(),
             name: "orders_2024".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             parent_name: "orders".to_string(),
             bound: PartitionBound::Range {
                 from: vec!["2024-01-01".to_string()],

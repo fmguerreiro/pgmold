@@ -108,7 +108,6 @@ pub fn load_schema_sources(sources: &[String]) -> Result<Schema> {
     dedup_overlong_identifiers(&mut merged.overlong_identifiers);
 
     merged.pending_policies = merged.finalize_partial();
-
     Ok(merged)
 }
 
@@ -390,6 +389,7 @@ mod tests {
                 name: "users".to_string(),
                 schema: "public".to_string(),
                 columns: std::collections::BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -414,6 +414,7 @@ mod tests {
                 name: "posts".to_string(),
                 schema: "public".to_string(),
                 columns: std::collections::BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -448,6 +449,7 @@ mod tests {
                 name: "users".to_string(),
                 schema: "public".to_string(),
                 columns: std::collections::BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -472,6 +474,7 @@ mod tests {
                 name: "users".to_string(),
                 schema: "public".to_string(),
                 columns: std::collections::BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),

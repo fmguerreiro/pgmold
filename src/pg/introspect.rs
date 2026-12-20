@@ -149,8 +149,9 @@ pub async fn introspect_schema(
     }
 
     for (qualified_name, table) in &mut schema.tables {
-        if let Some(columns) = all_columns.remove(qualified_name) {
+        if let Some((columns, column_order)) = all_columns.remove(qualified_name) {
             table.columns = columns;
+            table.column_order = column_order;
         }
         table.primary_key = all_primary_keys.remove(qualified_name);
         if let Some(mut indexes) = all_indexes.remove(qualified_name) {
@@ -185,13 +186,15 @@ pub async fn introspect_schema(
         }
     }
 
-    for (qualified_name, partition) in &mut schema.partitions {
-        if let Some(mut indexes) = all_partition_indexes.remove(qualified_name) {
+    for (partition_key, partition) in &mut schema.partitions {
+        if let Some((_, order)) = all_columns.remove(partition_key) {
+            partition.replay_table = Some(PartitionReplay::Pending(order));
+        }
+        if let Some(mut indexes) = all_partition_indexes.remove(partition_key) {
             indexes.sort();
             partition.indexes = indexes;
         }
-        if let Some(mut check_constraints) = all_partition_check_constraints.remove(qualified_name)
-        {
+        if let Some(mut check_constraints) = all_partition_check_constraints.remove(partition_key) {
             check_constraints.sort();
             partition.check_constraints = check_constraints;
         }
@@ -592,6 +595,7 @@ async fn introspect_tables(
             name: name.clone(),
             schema: schema.clone(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
@@ -715,6 +719,7 @@ async fn introspect_partitions(
             parent_schema,
             parent_name,
             bound,
+            replay_table: None,
             indexes: Vec::new(),
             check_constraints: Vec::new(),
             owner: Some(owner),
@@ -806,10 +811,12 @@ fn extract_paren_values(s: &str) -> Vec<String> {
     Vec::new()
 }
 
+type OrderedColumns = (BTreeMap<String, Column>, Vec<String>);
+
 async fn introspect_all_columns(
     connection: &PgConnection,
     target_schemas: &[String],
-) -> Result<BTreeMap<String, BTreeMap<String, Column>>> {
+) -> Result<BTreeMap<String, OrderedColumns>> {
     let rows = sqlx::query(
         r#"
         SELECT
@@ -831,7 +838,8 @@ async fn introspect_all_columns(
                  THEN pg_catalog.pg_get_expr(ad.adbin, a.attrelid)
                  ELSE NULL
             END AS generation_expression,
-            pg_catalog.col_description(t.oid, a.attnum) AS comment
+            pg_catalog.col_description(t.oid, a.attnum) AS comment,
+            t.relispartition AS is_partition
         FROM information_schema.columns c
         JOIN pg_catalog.pg_class t ON t.relname = c.table_name
         JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace AND n.nspname = c.table_schema
@@ -839,7 +847,6 @@ async fn introspect_all_columns(
         LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
         WHERE c.table_schema = ANY($1::text[])
           AND t.relkind IN ('r', 'p')
-          AND t.relispartition = false
         ORDER BY c.table_schema, c.table_name, c.ordinal_position
         "#,
     )
@@ -848,11 +855,18 @@ async fn introspect_all_columns(
     .await
     .map_err(|e| SchemaError::DatabaseError(format!("Failed to fetch columns: {e}")))?;
 
-    let mut result: BTreeMap<String, BTreeMap<String, Column>> = BTreeMap::new();
+    let mut result: BTreeMap<String, OrderedColumns> = BTreeMap::new();
     for row in rows {
         let table_schema: String = row.get("table_schema");
         let table_name: String = row.get("table_name");
         let name: String = row.get("column_name");
+        let (columns, column_order) = result
+            .entry(qualified_name(&table_schema, &table_name))
+            .or_default();
+        column_order.push(name.clone());
+        if row.get::<bool, _>("is_partition") {
+            continue;
+        }
         let data_type: String = row.get("data_type");
         let char_max_length: Option<i32> = row.get("character_maximum_length");
         let is_nullable: String = row.get("is_nullable");
@@ -878,20 +892,17 @@ async fn introspect_all_columns(
             )?,
         };
 
-        result
-            .entry(qualified_name(&table_schema, &table_name))
-            .or_default()
-            .insert(
-                name.clone(),
-                Column {
-                    name,
-                    data_type: pg_type,
-                    nullable: is_nullable == "YES",
-                    default: column_default,
-                    comment,
-                    generated: generation_expression,
-                },
-            );
+        columns.insert(
+            name.clone(),
+            Column {
+                name,
+                data_type: pg_type,
+                nullable: is_nullable == "YES",
+                default: column_default,
+                comment,
+                generated: generation_expression,
+            },
+        );
     }
 
     Ok(result)

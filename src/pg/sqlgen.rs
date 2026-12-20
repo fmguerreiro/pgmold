@@ -5,10 +5,10 @@ use crate::diff::{
 use crate::model::{
     parse_qualified_name, versioned_schema_name, Aggregate, AggregateParallel, ArgMode,
     CheckConstraint, Column, Domain, ExclusionConstraint, ForeignKey, Function, Index, IndexType,
-    Operator, Partition, PartitionBound, PartitionStrategy, PgType, Policy, PolicyCommand,
-    Privilege, QualifiedName, ReferentialAction, Rule, RuleEvent, SecurityType, Sequence,
-    SequenceDataType, Table, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming, VersionView,
-    View, Volatility,
+    Operator, Partition, PartitionBound, PartitionReplay, PartitionStrategy, PgType, Policy,
+    PolicyCommand, Privilege, QualifiedName, ReferentialAction, Rule, RuleEvent, SecurityType,
+    Sequence, SequenceDataType, Table, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming,
+    VersionView, View, Volatility,
 };
 
 pub fn generate_sql(ops: &[MigrationOp]) -> Vec<String> {
@@ -140,14 +140,7 @@ fn generate_op_sql(op: &MigrationOp) -> Vec<String> {
             )]
         }
 
-        MigrationOp::AttachPartition(partition) => {
-            vec![format!(
-                "ALTER TABLE {} ATTACH PARTITION {} {};",
-                quote_qualified(&partition.parent_schema, &partition.parent_name),
-                quote_qualified(&partition.schema, &partition.name),
-                format_partition_bound(&partition.bound),
-            )]
-        }
+        MigrationOp::AttachPartition(partition) => vec![generate_attach_partition(partition)],
 
         MigrationOp::AddColumn { table, column } => {
             vec![format!(
@@ -814,7 +807,26 @@ fn generate_alter_server(server: &crate::model::Server) -> String {
 fn generate_create_table(table: &Table) -> Vec<String> {
     let mut statements = Vec::new();
 
-    let mut column_defs: Vec<String> = table.columns.values().map(format_column).collect();
+    let mut column_defs: Vec<String> = if table.column_order.is_empty() {
+        table.columns.values().map(format_column).collect()
+    } else {
+        let mut definitions: Vec<String> = table
+            .column_order
+            .iter()
+            .filter_map(|name| table.columns.get(name))
+            .map(format_column)
+            .collect();
+        if definitions.len() != table.columns.len() {
+            definitions.extend(
+                table
+                    .columns
+                    .iter()
+                    .filter(|(name, _)| !table.column_order.contains(name))
+                    .map(|(_, column)| format_column(column)),
+            );
+        }
+        definitions
+    };
 
     if let Some(ref primary_key) = table.primary_key {
         column_defs.push(format!(
@@ -900,14 +912,29 @@ fn format_partition_bound(bound: &PartitionBound) -> String {
     }
 }
 
+fn generate_attach_partition(partition: &Partition) -> String {
+    format!(
+        "ALTER TABLE {} ATTACH PARTITION {} {};",
+        quote_qualified(&partition.parent_schema, &partition.parent_name),
+        quote_qualified(&partition.schema, &partition.name),
+        format_partition_bound(&partition.bound),
+    )
+}
+
 fn generate_create_partition(partition: &Partition) -> Vec<String> {
     let partition_name = quote_qualified(&partition.schema, &partition.name);
     let parent_name = quote_qualified(&partition.parent_schema, &partition.parent_name);
     let bound_clause = format_partition_bound(&partition.bound);
 
-    let mut statements = vec![format!(
-        "CREATE TABLE {partition_name} PARTITION OF {parent_name} {bound_clause};"
-    )];
+    let mut statements = if let Some(PartitionReplay::Ready(table)) = &partition.replay_table {
+        let mut statements = generate_create_table(table);
+        statements.push(generate_attach_partition(partition));
+        statements
+    } else {
+        vec![format!(
+            "CREATE TABLE {partition_name} PARTITION OF {parent_name} {bound_clause};"
+        )]
+    };
 
     for index in &partition.indexes {
         if index.is_constraint {
@@ -2168,6 +2195,7 @@ mod tests {
             name: "users".to_string(),
             schema: "public".to_string(),
             columns,
+            column_order: Vec::new(),
             indexes: vec![],
             primary_key: Some(PrimaryKey {
                 columns: vec!["id".to_string()],
@@ -2745,6 +2773,7 @@ mod tests {
             schema: "auth".to_string(),
             name: "users".to_string(),
             columns,
+            column_order: Vec::new(),
             indexes: vec![],
             primary_key: Some(PrimaryKey {
                 columns: vec!["id".to_string()],
@@ -4665,6 +4694,7 @@ mod tests {
             name: "events_2024".to_string(),
             schema: "public".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             parent_name: "events".to_string(),
             bound: PartitionBound::Range {
                 from: vec!["'2024-01-01'".to_string()],
@@ -4691,6 +4721,7 @@ mod tests {
             name: "events_2024".to_string(),
             schema: "public".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             parent_name: "events".to_string(),
             bound: PartitionBound::Range {
                 from: vec!["'2024-01-01'".to_string()],
@@ -4717,6 +4748,7 @@ mod tests {
             name: "events_other".to_string(),
             schema: "public".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             parent_name: "events".to_string(),
             bound: PartitionBound::Default,
             indexes: Vec::new(),

@@ -1,6 +1,6 @@
 use crate::diff::dump_planner::plan_dump;
 use crate::diff::{CommentObjectType, GrantObjectKind, MigrationOp, OwnerObjectKind};
-use crate::model::{Grant, QualifiedName, Schema};
+use crate::model::{qualified_name, Grant, QualifiedName, Schema};
 use crate::pg::sqlgen::generate_sql;
 
 fn push_owner_op(
@@ -426,7 +426,10 @@ pub fn schema_to_create_ops(schema: &Schema) -> Vec<MigrationOp> {
     }
 
     for partition in schema.partitions.values() {
-        ops.push(MigrationOp::CreatePartition(partition.clone()));
+        let parent = qualified_name(&partition.parent_schema, &partition.parent_name);
+        ops.push(MigrationOp::CreatePartition(
+            partition.for_create(schema.tables.get(&parent)),
+        ));
         push_constraint_comment_ops(
             &mut ops,
             &schema.table_constraint_comments,
@@ -899,7 +902,7 @@ mod tests {
         );
         assert_eq!(
             split.tables,
-            "CREATE TABLE \"public\".\"users\" (\n    \"email\" TEXT NOT NULL,\n    \"id\" BIGINT NOT NULL,\n    PRIMARY KEY (\"id\")\n);\n"
+            "CREATE TABLE \"public\".\"users\" (\n    \"id\" BIGINT NOT NULL,\n    \"email\" TEXT NOT NULL,\n    PRIMARY KEY (\"id\")\n);\n"
         );
         assert_eq!(
             split.functions,
@@ -1014,6 +1017,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: vec![],
             primary_key: None,
             foreign_keys: vec![],
@@ -1150,6 +1154,7 @@ mod tests {
             schema: "public".to_string(),
             name: "items".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: vec![],
             primary_key: None,
             foreign_keys: vec![],
@@ -1199,6 +1204,7 @@ mod tests {
             schema: "public".to_string(),
             name: "data".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: vec![],
             primary_key: None,
             foreign_keys: vec![],
