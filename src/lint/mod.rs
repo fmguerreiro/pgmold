@@ -116,12 +116,8 @@ pub fn has_errors(results: &[LintResult]) -> bool {
         .any(|r| matches!(r.severity, LintSeverity::Error))
 }
 
-/// Flags a plan that drops and adds columns on the same table in the same
-/// run: today that shape is either an unrelated drop and add, or a rename
-/// pgmold has no directive for, and it cannot tell which. Emitting the pair
-/// as-is would destroy the dropped column's data if it was actually a
-/// rename, so this blocks unless the author explicitly acknowledges the
-/// pair with `--allow-drop-add-pair`.
+/// Blocks same-table column drops paired with additions unless
+/// `--allow-drop-add-pair` is set; the pair may be an undeclared rename.
 fn lint_drop_add_pairs(ops: &[MigrationOp], options: &LintOptions) -> Vec<LintResult> {
     if options.allow_drop_add_pair {
         return Vec::new();
@@ -158,7 +154,7 @@ fn lint_drop_add_pairs(ops: &[MigrationOp], options: &LintOptions) -> Vec<LintRe
                 rule: "deny_drop_add_column_pair",
                 severity: LintSeverity::Error,
                 message: format!(
-                    "Table {table} drops column(s) {dropped_list} and adds column(s) {added_list} in the same plan; pgmold cannot tell a rename from an unrelated drop and add, and if this is a rename the drop would destroy that column's data. Pass --allow-drop-add-pair if this is not a rename and the drop is intentional."
+                    "Table {table} drops column(s) {dropped_list} and adds column(s) {added_list} in the same plan; pgmold cannot tell a rename from an unrelated drop and add, and if this is a rename the drop would destroy that column's data. Declare a rename with --rename on plan/apply, or pass --allow-drop-add-pair if the drop is intentional."
                 ),
             })
         })
@@ -452,6 +448,9 @@ fn lint_op(op: &MigrationOp, options: &LintOptions) -> Vec<LintResult> {
         | MigrationOp::AlterDomain { .. }
         | MigrationOp::CreateTable(_)
         | MigrationOp::CreatePartition(_)
+        | MigrationOp::RenameTable { .. }
+        | MigrationOp::RenameColumn { .. }
+        | MigrationOp::RenameIndex { .. }
         | MigrationOp::DetachPartition(_)
         | MigrationOp::AttachPartition(_)
         | MigrationOp::AddColumn { .. }
@@ -1358,15 +1357,20 @@ mod tests {
         };
 
         let results = lint_migration_plan(&ops, &options);
-        assert_eq!(
-            results,
-            vec![LintResult {
-                rule: "deny_drop_add_column_pair",
-                severity: LintSeverity::Error,
-                message: "Table public.suppliers drops column(s) entity_id and adds column(s) supplier_id in the same plan; pgmold cannot tell a rename from an unrelated drop and add, and if this is a rename the drop would destroy that column's data. Pass --allow-drop-add-pair if this is not a rename and the drop is intentional.".to_string(),
-            }]
-        );
+        let [error] = results.as_slice() else {
+            panic!("expected one error, got {results:?}");
+        };
+        assert_eq!(error.rule, "deny_drop_add_column_pair");
         assert!(has_errors(&results));
+        for detail in [
+            "public.suppliers",
+            "entity_id",
+            "supplier_id",
+            "--rename",
+            "--allow-drop-add-pair",
+        ] {
+            assert!(error.message.contains(detail), "{error:?}");
+        }
     }
 
     #[test]
@@ -1420,14 +1424,12 @@ mod tests {
         };
 
         let results = lint_migration_plan(&ops, &options);
-        assert_eq!(
-            results,
-            vec![LintResult {
-                rule: "deny_drop_add_column_pair",
-                severity: LintSeverity::Error,
-                message: "Table public.suppliers drops column(s) entity_id, legacy_code and adds column(s) supplier_id, supplier_code in the same plan; pgmold cannot tell a rename from an unrelated drop and add, and if this is a rename the drop would destroy that column's data. Pass --allow-drop-add-pair if this is not a rename and the drop is intentional.".to_string(),
-            }]
-        );
+        let [error] = results.as_slice() else {
+            panic!("expected one error for the table, got {results:?}");
+        };
+        for column in ["entity_id", "legacy_code", "supplier_id", "supplier_code"] {
+            assert!(error.message.contains(column), "{error:?}");
+        }
     }
 
     #[test]

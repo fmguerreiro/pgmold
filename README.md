@@ -397,26 +397,19 @@ Set `PGMOLD_PROD=1` for production mode, which blocks table drops entirely.
 
 ## Known Limitations
 
-### Renames are not detected
+### Renames must be declared
 
-pgmold compares two snapshots (schema files vs. live database), so a rename of a column, table, index, or constraint looks identical to a drop + add. pgmold will emit the destructive form, which **destroys the column data and cascades to dependent objects**.
+Update the desired schema to use the new name, then pass the same `--rename`
+flag to `plan` and `apply` with `PGMOLD_DATABASE_URL` set. PostgreSQL renames the
+object without dropping its data.
 
-```sql
--- Schema file change: rename entity_id to supplier_id
--- pgmold emits:
-ALTER TABLE orders ADD COLUMN supplier_id UUID;
-ALTER TABLE orders DROP COLUMN entity_id CASCADE;
+```bash
+pgmold plan -s sql:schema.sql --rename public.orders.entity_id:supplier_id
+pgmold apply -s sql:schema.sql --rename public.orders.entity_id:supplier_id
 ```
 
-Heuristic detection was rejected: a wrong guess silently destroys data.
-
-**Workaround**: apply the rename directly to the database first, then update the schema file:
-
-```sql
-ALTER TABLE orders RENAME COLUMN entity_id TO supplier_id;
-```
-
-`pgmold plan` will then show no changes. An explicit rename directive is under design; full rationale and edge cases are in the [limitations reference](https://pgmold.dev/docs/reference/limitations/).
+See the [rename syntax and limitations](https://pgmold.dev/docs/reference/limitations/#renames-must-be-declared)
+for tables, indexes, and existing dependencies.
 
 ## Comparison with Other Tools
 

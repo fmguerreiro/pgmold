@@ -122,6 +122,25 @@ fn generate_op_sql(op: &MigrationOp) -> Vec<String> {
             )]
         }
 
+        MigrationOp::RenameTable { schema, from, to } => vec![format!(
+            "ALTER TABLE {} RENAME TO {};",
+            quote_qualified(schema, from),
+            quote_ident(to)
+        )],
+
+        MigrationOp::RenameColumn { table, from, to } => vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {};",
+            quote_qualified(&table.schema, &table.name),
+            quote_ident(from),
+            quote_ident(to)
+        )],
+
+        MigrationOp::RenameIndex { table, from, to } => vec![format!(
+            "ALTER INDEX {} RENAME TO {};",
+            quote_qualified(&table.schema, from),
+            quote_ident(to)
+        )],
+
         MigrationOp::CreatePartition(partition) => generate_create_partition(partition),
 
         MigrationOp::DropPartition(name) => {

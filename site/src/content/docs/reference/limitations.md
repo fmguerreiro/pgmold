@@ -5,51 +5,40 @@ description: Architectural limitations of pgmold and recommended workarounds.
 
 pgmold compares two snapshots (your SQL schema files as desired state, the live database as current state) and emits the difference. This is simple, deterministic, and safe for most schema changes, but it cannot express certain transitions where the snapshot alone loses the relevant information.
 
-## Renames are not detected
+## Renames must be declared
 
-pgmold cannot detect renames of columns, tables, indexes, or constraints. After a rename, the schema file contains no evidence that one identifier used to be another. The old name is simply absent and the new name is simply present.
+Use the new name in your desired schema, then supply the same `--rename` flags
+to `pgmold plan` and `pgmold apply`. The flags work with both SQL files and
+Drizzle schemas. PostgreSQL performs a catalog update without moving table data.
 
-For a column rename from `entity_id` to `supplier_id`, pgmold emits:
+| To rename | Example flag |
+| --- | --- |
+| Column | `--rename public.orders.entity_id:supplier_id` |
+| Table | `--rename public.orders:purchases` |
+| Index | `--rename index:public.orders.entity_idx:supplier_idx` |
 
-```sql
-ALTER TABLE orders ADD COLUMN supplier_id UUID;
-ALTER TABLE orders DROP COLUMN entity_id CASCADE;
-```
+Repeat `--rename` for multiple objects. If you rename a table and one of its
+columns or indexes in the same plan, use the table's **old** name in both member
+flags. For mixed-case names or names containing punctuation, use PostgreSQL
+double quotes inside a shell-quoted value, for example
+`--rename 'public."Order"."Entity.ID":"Supplier.ID"'`.
 
-**This destroys the column data and cascades to dependent indexes, constraints, and views.**
+Drop the flags once the rename has run everywhere. A flag that already matches
+the live and desired schemas warns without emitting another rename. A flag with
+a missing source and no matching destination fails. `plan --reverse` inverts
+pending renames; `plan --zero-downtime` cannot be combined with `--rename`.
 
-### Why pgmold doesn't guess
+Without a declaration, pgmold treats the names as separate objects. `apply`
+rejects a drop and add of columns on the same table unless you explicitly pass
+`--allow-drop-add-pair`. `--allow-destructive` alone does not override that check.
 
-Heuristic matching ("this dropped column looks like that added column") was considered and rejected. A wrong guess silently destroys data: strictly worse than failing loudly. Until pgmold has an explicit way for you to declare "this is a rename," it emits drop + add. Applying the drop is blocked by default.
+PostgreSQL preserves view output column names. If a view exposed the old column
+name, keep that name as an alias in the desired schema unless you intend to change
+the view's public interface. Update function bodies that refer to old names;
+PostgreSQL does not rewrite names inside function source text.
 
-### How other tools handle this
-
-pgmold's behavior is the dominant pattern in declarative schema-diff tools. Stripe's [pg-schema-diff](https://github.com/stripe/pg-schema-diff) documents it directly: "If you rename an object, it will be treated as a drop and an add". Supabase's declarative schemas inherit the same limitation through their use of [migra](https://github.com/djrobstep/migra) under the hood; the [Supabase docs](https://supabase.com/docs/guides/local-development/declarative-database-schemas) list rename-relevant gaps in a "Known caveats" section, and an open CLI bug ([supabase/cli#1721](https://github.com/supabase/cli/issues/1721)) is tracked as "On table rename `supabase db pull` creates migration to DROP table, not RENAME". [pgschema](https://www.pgschema.com/) behaves the same.
-
-Two alternatives exist in shipping tools:
-
-- **Interactive detection** ([Atlas](https://atlasgo.io)): in the versioned migration workflow, `atlas migrate diff` prompts at diff time ("Did you rename column X to Y?"). Works for local dev, less useful for CI and automated workflows.
-- **Explicit annotation** ([sqldef](https://github.com/sqldef/sqldef)): the author writes `-- @renamed from=old_name` inline in the SQL. The author carries the intent; the tool emits a safe `RENAME`.
-
-pgmold has not picked one. See [Future direction](#future-direction).
-
-### Workaround
-
-1. Apply the rename directly to the database:
-
-   ```sql
-   ALTER TABLE orders RENAME COLUMN entity_id TO supplier_id;
-   ```
-
-2. Update any function bodies that reference the old column name. Function source is stored as plain text in `pg_proc.prosrc` and is not rewritten by `RENAME COLUMN`. Functions referencing the old name will fail at next call or return wrong results.
-
-3. Update the schema file to use the new column name.
-
-4. Run `pgmold plan`. The column diff will be empty.
-
-`ALTER TABLE ... RENAME COLUMN` is instant in PostgreSQL: a catalog-only operation with no data movement. The same approach works for `RENAME TABLE`, `RENAME INDEX`, and `RENAME CONSTRAINT`.
-
-Views are usually safe to leave alone. PostgreSQL tracks view dependencies by OID, so a view that selected the old column keeps working after the rename. pgmold's view introspection may surface a transient diff in the view's definition text until you align the schema file with the regenerated form; that diff is cosmetic, not a correctness issue.
+To rename an object that the flag does not support, such as a constraint, run
+the corresponding `ALTER ... RENAME` in PostgreSQL before updating the schema.
 
 ### Catching unintended renames in CI
 
@@ -59,8 +48,8 @@ Run `pgmold plan` in CI to preview schema changes without applying them:
 pgmold plan -s sql:schema/ -d "$DATABASE_URL"
 ```
 
-An ordinary plan can exit successfully even when it contains destructive operations. Do not rely on its exit status to catch them. Review the output for a `DROP COLUMN entity_id` paired with an `ADD COLUMN supplier_id`, and apply the rename manually before merging. The `apply` command blocks destructive operations by default.
-
-### Future direction
-
-Support for an explicit rename directive (sidecar file or inline annotation) is under design. The mechanical implementation is small; the authoring surface (how you declare a rename without polluting the schema snapshot) is the open question.
+A plan can succeed even when it contains destructive operations. Review the
+output rather than relying on the exit status. If you see `DROP COLUMN entity_id`
+paired with `ADD COLUMN supplier_id` for an intended rename, add
+`--rename public.orders.entity_id:supplier_id` to the plan and review it again.
+`apply` blocks destructive operations by default.

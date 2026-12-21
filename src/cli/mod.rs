@@ -6,7 +6,7 @@ use serde::Serialize;
 use sqlx::Executor;
 
 use pgmold::check::{check_schema, has_errors as check_has_errors, IssueSeverity};
-use pgmold::diff::{compute_diff, planner::plan_migration_checked, MigrationOp};
+use pgmold::diff::{compute_diff, planner::plan_migration_checked, MigrationOp, Rename};
 use pgmold::drift::detect_drift;
 use pgmold::dump::{generate_dump, generate_split_dump};
 use pgmold::expand_contract::expand_operations;
@@ -286,6 +286,9 @@ enum Commands {
         /// Generate rollback SQL (reverse direction: schema → database)
         #[arg(long)]
         reverse: bool,
+        /// Rename a table (schema.old:new), column (schema.table.old:new), or index (index:schema.table.old:new). Repeat as needed.
+        #[arg(long, conflicts_with = "zero_downtime")]
+        rename: Vec<Rename>,
         #[command(flatten)]
         filter: FilterArgs,
         /// Output plan as JSON for CI integration
@@ -299,7 +302,7 @@ enum Commands {
         /// Allow destructive operations (DROP TABLE, DROP COLUMN, etc.) during --validate
         #[arg(long)]
         allow_destructive: bool,
-        /// Allow a plan that drops and adds columns on the same table in the same run. This shape is either an unrelated drop and add, or a rename pgmold cannot express, and pgmold cannot tell which.
+        /// Allow an intentional drop and add of columns on the same table in the same run. Use --rename for a rename.
         #[arg(long)]
         allow_drop_add_pair: bool,
         /// Validate migration against a temporary database before applying (e.g., db:postgres://localhost:5433/tempdb). Source rows are not copied; successful validation does not guarantee the migration will work on existing source rows.
@@ -318,10 +321,13 @@ enum Commands {
         /// Preview the SQL without executing
         #[arg(long)]
         dry_run: bool,
+        /// Rename a table (schema.old:new), column (schema.table.old:new), or index (index:schema.table.old:new). Repeat as needed.
+        #[arg(long)]
+        rename: Vec<Rename>,
         /// Allow destructive operations (DROP TABLE, DROP COLUMN, etc.)
         #[arg(long)]
         allow_destructive: bool,
-        /// Allow a plan that drops and adds columns on the same table in the same run. This shape is either an unrelated drop and add, or a rename pgmold cannot express, and pgmold cannot tell which.
+        /// Allow an intentional drop and add of columns on the same table in the same run. Use --rename for a rename.
         #[arg(long)]
         allow_drop_add_pair: bool,
         /// Target PostgreSQL schemas to compare (comma-separated)
@@ -522,6 +528,15 @@ async fn run_validation(
     Ok(validation_result)
 }
 
+fn print_plan_error(json: bool, error: &pgmold::util::SchemaError) {
+    if json {
+        let _ = print_json(&serde_json::json!({
+            "success": false,
+            "error": error.to_string(),
+        }));
+    }
+}
+
 fn block_destructive_plan_validation(
     ops: &[pgmold::diff::MigrationOp],
     json: bool,
@@ -619,6 +634,7 @@ pub async fn run() -> Result<()> {
             database,
             target_schemas,
             reverse,
+            rename,
             filter,
             json,
             zero_downtime,
@@ -639,9 +655,7 @@ pub async fn run() -> Result<()> {
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
 
-            // Compute the forward plan (current DB → desired target schema).
-            // For --reverse we swap from/to after loading the schemas.
-            let forward_plan = compute_migration_plan(
+            let migration_plan = compute_migration_plan(
                 &schema,
                 &connection,
                 &target_schemas,
@@ -649,34 +663,18 @@ pub async fn run() -> Result<()> {
                 &PlanOptions {
                     manage_ownership,
                     manage_grants,
-                    excluded_grant_roles: excluded_grant_roles.clone(),
+                    excluded_grant_roles,
                     include_extension_objects,
                     exclude_unmanaged_partitions,
+                    renames: rename,
+                    reverse,
                 },
             )
             .await
-            .map_err(|e| anyhow!("{e}"))?;
-
-            let (ops, filtered_db_schema, filtered_target) = if reverse {
-                let reverse_ops = plan_migration_checked(pgmold::diff::compute_diff_with_flags(
-                    &forward_plan.target_schema,
-                    &forward_plan.current_schema,
-                    manage_ownership,
-                    manage_grants,
-                    &excluded_grant_roles,
-                ))?;
-                (
-                    reverse_ops,
-                    forward_plan.target_schema,
-                    forward_plan.current_schema,
-                )
-            } else {
-                (
-                    forward_plan.ops,
-                    forward_plan.current_schema,
-                    forward_plan.target_schema,
-                )
-            };
+            .inspect_err(|e| print_plan_error(json, e))?;
+            let ops = migration_plan.ops;
+            let filtered_db_schema = migration_plan.current_schema;
+            let filtered_target = migration_plan.target_schema;
 
             let validation_info = if let Some(validate_db_url) = &validate {
                 block_destructive_plan_validation(
@@ -792,7 +790,10 @@ pub async fn run() -> Result<()> {
                         &identifier_warnings,
                         validation_info.as_ref(),
                     );
-                    output.migration_warnings = lint_required_column_additions(&ops)
+                    output.migration_warnings = migration_plan
+                        .rename_warnings
+                        .into_iter()
+                        .chain(lint_required_column_additions(&ops))
                         .map(|warning| warning.message)
                         .collect();
                     print_json(&output)?;
@@ -802,6 +803,7 @@ pub async fn run() -> Result<()> {
                     }
                     for warning in identifier_warnings
                         .into_iter()
+                        .chain(migration_plan.rename_warnings)
                         .chain(lint_required_column_additions(&ops))
                     {
                         println!("[WARNING] {}: {}", warning.rule, warning.message);
@@ -827,6 +829,7 @@ pub async fn run() -> Result<()> {
             schema,
             database,
             dry_run,
+            rename,
             allow_destructive,
             allow_drop_add_pair,
             target_schemas,
@@ -858,9 +861,11 @@ pub async fn run() -> Result<()> {
             let plan_options = PlanOptions {
                 manage_ownership,
                 manage_grants,
-                excluded_grant_roles: excluded_grant_roles.clone(),
+                excluded_grant_roles,
                 include_extension_objects,
                 exclude_unmanaged_partitions,
+                renames: rename,
+                reverse: false,
             };
             let migration_plan = compute_migration_plan(
                 &schema,
@@ -870,7 +875,7 @@ pub async fn run() -> Result<()> {
                 &plan_options,
             )
             .await
-            .map_err(|e| anyhow!("{e}"))?;
+            .inspect_err(|e| print_plan_error(json, e))?;
             let ops = migration_plan.ops;
             let filtered_db_schema = migration_plan.current_schema;
             let filtered_target = migration_plan.target_schema;
@@ -885,6 +890,7 @@ pub async fn run() -> Result<()> {
                 })?;
             let mut lint_results = lint_migration_plan(&ops, &lint_options);
             lint_results.extend(lint_schema(&filtered_target));
+            lint_results.extend(migration_plan.rename_warnings);
 
             if !json {
                 for lint_result in &lint_results {
@@ -1097,6 +1103,7 @@ pub async fn run() -> Result<()> {
                 excluded_grant_roles: grants.excluded_grant_roles(),
                 include_extension_objects: filter.include_extension_objects,
                 exclude_unmanaged_partitions: filter.exclude_unmanaged_partitions,
+                ..PlanOptions::default()
             };
             let filter = filter.to_filter()?;
 
@@ -1329,6 +1336,7 @@ pub async fn run() -> Result<()> {
                 excluded_grant_roles: grants.excluded_grant_roles(),
                 include_extension_objects: filter.include_extension_objects,
                 exclude_unmanaged_partitions: filter.exclude_unmanaged_partitions,
+                ..PlanOptions::default()
             };
             let filter = filter.to_filter()?;
 
