@@ -1476,6 +1476,7 @@ mod tests {
                 schema: "public".to_string(),
                 name: "new_table".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),

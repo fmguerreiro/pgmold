@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use pgmold::model::PartitionReplay;
 
 async fn apply_and_assert_convergence(
     connection: &PgConnection,
@@ -40,6 +41,463 @@ async fn assert_convergence_public(schema_sql: &str) {
     let connection = PgConnection::new(&url).await.unwrap();
     let target = parse_sql_string(schema_sql).unwrap();
     apply_and_assert_convergence(&connection, &target, &["public"]).await;
+}
+
+#[tokio::test]
+async fn create_table_preserves_column_order_and_existing_tables() {
+    use sqlx::Row;
+
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    let target = parse_sql_string(
+        "CREATE TABLE contacts (id bigint PRIMARY KEY, shipping_city text NOT NULL, billing_city text NOT NULL);",
+    ).unwrap();
+    let empty = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    let sql = generate_sql(&plan_migration(compute_diff(&empty, &target)));
+    for statement in &sql {
+        sqlx::query(statement)
+            .execute(connection.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO contacts VALUES (1, 'Portland', 'Boston')")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    let row = sqlx::query("SELECT shipping_city, billing_city FROM contacts")
+        .fetch_one(connection.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("shipping_city"), "Portland");
+    assert_eq!(row.get::<String, _>("billing_city"), "Boston");
+    let after = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    assert!(compute_diff(&after, &target).is_empty());
+
+    sqlx::query("DROP TABLE contacts")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE contacts (shipping_city text NOT NULL, id bigint PRIMARY KEY, billing_city text NOT NULL)")
+        .execute(connection.pool()).await.unwrap();
+    let legacy = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    assert!(compute_diff(&legacy, &target).is_empty());
+    let dump = generate_dump(&legacy, None);
+    assert!(dump.find("\"shipping_city\"").unwrap() < dump.find("\"id\"").unwrap());
+    assert!(dump.find("\"id\"").unwrap() < dump.find("\"billing_city\"").unwrap());
+}
+
+#[test]
+fn create_table_order_survives_alters_and_serialization() {
+    let target = parse_sql_string(
+        "CREATE TABLE contacts (id bigint, shipping_city text, discard text);
+         ALTER TABLE contacts ADD COLUMN billing_city text;
+         ALTER TABLE contacts ADD COLUMN IF NOT EXISTS billing_city bigserial;
+         ALTER TABLE contacts DROP COLUMN discard;
+         ALTER TABLE contacts RENAME COLUMN shipping_city TO shipping;
+         ALTER TABLE missing ADD COLUMN ignored text;",
+    )
+    .unwrap();
+    let table = &target.tables["public.contacts"];
+    assert_eq!(table.column_order, ["id", "shipping", "billing_city"]);
+    assert_eq!(
+        table.columns["billing_city"].data_type,
+        pgmold::model::PgType::Text
+    );
+    assert!(target.sequences.is_empty());
+    let json = serde_json::to_string(table).unwrap();
+    let restored: pgmold::model::Table = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.column_order, table.column_order);
+    let mut legacy = serde_json::to_value(table).unwrap();
+    legacy.as_object_mut().unwrap().remove("column_order");
+    let restored: pgmold::model::Table = serde_json::from_value(legacy).unwrap();
+    assert!(restored.column_order.is_empty());
+    let legacy_sql = generate_sql(&[MigrationOp::CreateTable(restored)]);
+    assert!(
+        legacy_sql[0].find("\"billing_city\"").unwrap() < legacy_sql[0].find("\"id\"").unwrap()
+    );
+
+    let mut reordered = target.clone();
+    reordered
+        .tables
+        .get_mut("public.contacts")
+        .unwrap()
+        .column_order
+        .reverse();
+    assert_eq!(target.fingerprint(), reordered.fingerprint());
+    assert!(compute_diff(&target, &reordered).is_empty());
+    let sql = generate_sql(&plan_migration(compute_diff(&Schema::new(), &target)));
+    let create = sql.iter().find(|s| s.starts_with("CREATE TABLE")).unwrap();
+    assert!(create.find("\"id\"").unwrap() < create.find("\"shipping\"").unwrap());
+    assert!(create.find("\"shipping\"").unwrap() < create.find("\"billing_city\"").unwrap());
+
+    let conditional = parse_sql_string(
+        "CREATE TABLE t (z bigint, a text);
+         CREATE TABLE IF NOT EXISTS t (a integer, z text);
+         ALTER TABLE t ADD COLUMN IF NOT EXISTS a bigserial;",
+    )
+    .unwrap();
+    let table = &conditional.tables["public.t"];
+    assert_eq!(table.column_order, ["z", "a"]);
+    assert_eq!(table.columns["a"].data_type, pgmold::model::PgType::Text);
+    assert!(conditional.sequences.is_empty());
+
+    let replaced = parse_sql_string("CREATE TABLE t (z bigint); CREATE TABLE t (a text);").unwrap();
+    assert_eq!(replaced.tables["public.t"].column_order, ["a"]);
+}
+
+#[tokio::test]
+async fn attached_partition_order_survives_creation_and_dump() {
+    use sqlx::Row;
+
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    let target = parse_sql_string(
+        "CREATE TABLE parent (z bigint NOT NULL, a text DEFAULT 'fallback',
+             computed bigint GENERATED ALWAYS AS (public.parent.z + 1) STORED,
+             CONSTRAINT positive CHECK (parent.z >= 0)) PARTITION BY RANGE (z);
+         CREATE TABLE child (a text, z bigint NOT NULL,
+             computed bigint GENERATED ALWAYS AS (z + 1) STORED);
+         ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM ('0') TO ('100');",
+    )
+    .unwrap();
+    let empty = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    let statements = generate_sql(&plan_migration(compute_diff(&empty, &target)));
+    let partition = &target.partitions["public.child"];
+    let restored: pgmold::model::Partition =
+        serde_json::from_str(&serde_json::to_string(partition).unwrap()).unwrap();
+    assert!(restored.replay_table.is_some());
+
+    let filter = pgmold::filter::Filter::new(
+        &[],
+        &[],
+        &[],
+        &[pgmold::filter::ObjectType::CheckConstraints],
+    )
+    .unwrap();
+    let filtered = pgmold::filter::filter_schema(&target, &filter);
+    let filtered_sql =
+        generate_sql(&plan_migration(compute_diff(&Schema::new(), &filtered))).join("\n");
+    assert!(filtered_sql.contains("ATTACH PARTITION"));
+    assert!(!filtered_sql.contains("CHECK"));
+    assert!(!generate_dump(&filtered, None).contains("CHECK"));
+
+    for statement in &statements {
+        sqlx::query(statement)
+            .execute(connection.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO child VALUES ('Portland', 1, DEFAULT)")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    let row = sqlx::query("INSERT INTO child (z) VALUES (2) RETURNING a, computed")
+        .fetch_one(connection.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("a"), "fallback");
+    assert_eq!(row.get::<i64, _>("computed"), 3);
+
+    let after = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    assert!(compute_diff(&after, &target).is_empty());
+    let dump = generate_dump(&after, None);
+    sqlx::query("DROP TABLE parent CASCADE")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&dump)
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO child VALUES ('Boston', 3, DEFAULT)")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    let after_restore = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    assert!(compute_diff(&after_restore, &target).is_empty());
+}
+
+#[tokio::test]
+async fn partition_sql_replays_database_qualified_checks() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    let name = "\"parent_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_xé\"";
+    let parent = format!(
+        "CREATE TABLE {name} (z bigint, a text,
+         oid_at_insert bigint GENERATED ALWAYS AS ({name}.tableoid::bigint) STORED,
+         CONSTRAINT positive CHECK (postgres.public.{name}.z >= 0),
+         CONSTRAINT whole_row CHECK (ROW(public.{name}.*, true) IS NOT NULL)
+        ) PARTITION BY RANGE (z);"
+    );
+    let target = parse_sql_string(&format!(
+        "{parent} CREATE TABLE child (a text, z bigint,
+             oid_at_insert bigint GENERATED ALWAYS AS (tableoid::bigint) STORED);
+         ALTER TABLE {name} ATTACH PARTITION child FOR VALUES FROM ('-10') TO ('10');"
+    ))
+    .unwrap();
+    for statement in generate_sql(&plan_migration(compute_diff(&Schema::new(), &target))) {
+        sqlx::query(&statement)
+            .execute(connection.pool())
+            .await
+            .unwrap();
+    }
+    let generated_matches: bool = sqlx::query_scalar(
+        "INSERT INTO child VALUES ('Portland', 1, DEFAULT) RETURNING oid_at_insert = tableoid::bigint",
+    )
+    .fetch_one(connection.pool())
+    .await
+    .unwrap();
+    assert!(generated_matches);
+    let error = sqlx::query("INSERT INTO child VALUES ('Boston', -1, DEFAULT)")
+        .execute(connection.pool())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().constraint(),
+        Some("positive")
+    );
+}
+
+#[tokio::test]
+async fn direct_partition_sql_inherits_attributes_from_the_live_parent() {
+    use pgmold::diff::MigrationOp;
+
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    let parent = "CREATE TABLE parent (z bigint NOT NULL, a text COLLATE \"C\" DEFAULT 'live')
+        PARTITION BY RANGE (z);";
+    sqlx::query(parent)
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    let target = parse_sql_string(&format!(
+        "{parent}
+         CREATE TABLE child (a text COLLATE \"C\", z bigint NOT NULL);
+         ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM ('0') TO ('10');"
+    ))
+    .unwrap();
+    let partition = target.partitions["public.child"].clone();
+    for statement in generate_sql(&[MigrationOp::CreatePartition(partition)]) {
+        sqlx::query(&statement)
+            .execute(connection.pool())
+            .await
+            .unwrap();
+    }
+    let value: String = sqlx::query_scalar("INSERT INTO child VALUES (1, DEFAULT) RETURNING a")
+        .fetch_one(connection.pool())
+        .await
+        .unwrap();
+    assert_eq!(value, "live");
+}
+
+#[tokio::test]
+async fn existing_parent_keeps_its_live_partition_attributes() {
+    use sqlx::Row;
+
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    sqlx::query("CREATE TABLE parent (z bigint NOT NULL, a text COLLATE \"C\" DEFAULT 'live') PARTITION BY RANGE (z)")
+        .execute(connection.pool()).await.unwrap();
+    let target = parse_sql_string(
+        "CREATE TABLE parent (z bigint NOT NULL, a text DEFAULT 'live') PARTITION BY RANGE (z);
+         CREATE TABLE child (a text, z bigint NOT NULL);
+         ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM ('0') TO ('100');",
+    )
+    .unwrap();
+    let current = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    let sql = generate_sql(&plan_migration(compute_diff(&current, &target)));
+    assert!(sql.iter().any(|s| s.contains("PARTITION OF")));
+    let mut filtered_current = current.clone();
+    let mut filtered_target = target.clone();
+    filtered_current.tables.remove("public.parent");
+    filtered_target.tables.remove("public.parent");
+    let sql = generate_sql(&plan_migration(compute_diff(
+        &filtered_current,
+        &filtered_target,
+    )));
+    assert!(sql.iter().any(|s| s.contains("PARTITION OF")));
+    for statement in &sql {
+        sqlx::query(statement)
+            .execute(connection.pool())
+            .await
+            .unwrap();
+    }
+    let row = sqlx::query("INSERT INTO child (z) VALUES (1) RETURNING a")
+        .fetch_one(connection.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("a"), "live");
+    let collation: String = sqlx::query_scalar(
+        "SELECT collation_name::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'child' AND column_name = 'a'",
+    ).fetch_one(connection.pool()).await.unwrap();
+    assert_eq!(collation, "C");
+    let after = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    assert!(compute_diff(&after, &target).is_empty());
+
+    sqlx::raw_sql("DROP TABLE child; CREATE TABLE child (a text COLLATE \"C\", z bigint NOT NULL); ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM ('0') TO ('100');")
+        .execute(connection.pool()).await.unwrap();
+    let mut filtered = introspect_schema(&connection, &["public".into()], false)
+        .await
+        .unwrap();
+    assert!(filtered.partitions["public.child"].replay_table.is_some());
+    filtered.tables.remove("public.parent");
+    let dump = generate_dump(&filtered, None);
+    assert!(dump.contains("PARTITION OF"));
+    assert!(pgmold::dump::generate_split_dump(&filtered)
+        .tables
+        .contains("PARTITION OF"));
+    sqlx::query("DROP TABLE child")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&dump)
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    let collation: String = sqlx::query_scalar(
+        "SELECT collation_name::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'child' AND column_name = 'a'",
+    ).fetch_one(connection.pool()).await.unwrap();
+    assert_eq!(collation, "C");
+}
+
+#[test]
+fn partition_replay_survives_split_sources_and_parent_column_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("parent.sql");
+    let child = dir.path().join("child.sql");
+    std::fs::write(
+        &parent,
+        "CREATE TABLE parent (z bigint, a text DEFAULT 'fallback') PARTITION BY RANGE (z);",
+    )
+    .unwrap();
+    std::fs::write(&child, "CREATE TABLE child (a text, z bigint); ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM ('0') TO ('100');").unwrap();
+    let target = load_schema_sources(&[
+        parent.to_string_lossy().into_owned(),
+        child.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    let sql = generate_sql(&plan_migration(compute_diff(&Schema::new(), &target)));
+    let create = sql
+        .iter()
+        .find(|s| s.starts_with("CREATE TABLE \"public\".\"child\""))
+        .unwrap();
+    assert!(create.find("\"a\"").unwrap() < create.find("\"z\"").unwrap());
+
+    let split_sources = pgmold::provider::load_schema_from_sources(&[
+        format!("sql:{}", parent.display()),
+        format!("sql:{}", child.display()),
+    ])
+    .unwrap();
+    let sql = generate_sql(&plan_migration(compute_diff(
+        &Schema::new(),
+        &split_sources,
+    )));
+    let create = sql
+        .iter()
+        .find(|s| s.starts_with("CREATE TABLE \"public\".\"child\""))
+        .unwrap();
+    assert!(create.contains("DEFAULT 'fallback'"));
+
+    let mut partial = split_sources.clone();
+    partial
+        .partitions
+        .get_mut("public.child")
+        .unwrap()
+        .replay_table = Some(PartitionReplay::Pending(vec!["a".into()]));
+    let sql = generate_sql(&plan_migration(compute_diff(&Schema::new(), &partial)));
+    assert!(sql
+        .iter()
+        .any(|statement| statement.contains("PARTITION OF")));
+
+    let target = parse_sql_string(
+        "CREATE TABLE parent (z bigint, a text) PARTITION BY RANGE (z);
+         CREATE TABLE child (a text, z bigint);
+         ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM ('0') TO ('100');
+         ALTER TABLE parent RENAME COLUMN a TO b;",
+    )
+    .unwrap();
+    let sql = generate_sql(&plan_migration(compute_diff(&Schema::new(), &target)));
+    let create = sql
+        .iter()
+        .find(|s| s.starts_with("CREATE TABLE \"public\".\"child\""))
+        .unwrap();
+    assert!(create.find("\"b\"").unwrap() < create.find("\"z\"").unwrap());
+
+    let target = parse_sql_string(
+        "CREATE TABLE parent (z bigint, a text) PARTITION BY RANGE (z);
+         CREATE TABLE child (a text, z bigint);
+         ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM ('0') TO ('100');
+         CREATE TABLE leaf (a text, z bigint);
+         ALTER TABLE child ATTACH PARTITION leaf FOR VALUES FROM ('0') TO ('50');
+         ALTER TABLE parent DROP COLUMN a;
+         ALTER TABLE parent ADD COLUMN a text;
+         ALTER TABLE parent ADD COLUMN IF NOT EXISTS a bigint;
+         ALTER TABLE parent RENAME COLUMN a TO b;",
+    )
+    .unwrap();
+    assert_eq!(target.tables["public.parent"].column_order, ["z", "b"]);
+    let Some(PartitionReplay::Pending(order)) = &target.partitions["public.leaf"].replay_table
+    else {
+        panic!("subpartition should still retain the unresolved order");
+    };
+    assert_eq!(order, &["z", "b"]);
+
+    parse_sql_string(
+        "CREATE TABLE a (z bigint, v text) PARTITION BY RANGE (z);
+         CREATE TABLE b PARTITION OF a FOR VALUES FROM (0) TO (10);
+         DROP TABLE a CASCADE;
+         CREATE TABLE b (z bigint, v text) PARTITION BY RANGE (z);
+         CREATE TABLE a (v text, z bigint);
+         ALTER TABLE b ATTACH PARTITION a FOR VALUES FROM (0) TO (10);
+         ALTER TABLE b ADD COLUMN c bigint;",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn partition_only_introspection_skips_unsupported_child_types() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    sqlx::raw_sql("CREATE SCHEMA external; CREATE TABLE public.bit_parent (z bigint, bits bit varying) PARTITION BY RANGE (z); CREATE TABLE external.bit_child PARTITION OF public.bit_parent FOR VALUES FROM (0) TO (100);")
+        .execute(connection.pool()).await.unwrap();
+    let schema = introspect_schema(&connection, &["external".into()], false)
+        .await
+        .unwrap();
+    assert!(schema.partitions.contains_key("external.bit_child"));
+    assert!(generate_dump(&schema, None).contains("PARTITION OF"));
+}
+
+#[test]
+fn direct_partition_and_legacy_payload_keep_inherited_order() {
+    let target = parse_sql_string(
+        "CREATE TABLE parent (z bigint, a text) PARTITION BY RANGE (z);
+         CREATE TABLE child PARTITION OF parent FOR VALUES FROM ('0') TO ('100');",
+    )
+    .unwrap();
+    let partition = &target.partitions["public.child"];
+    assert!(partition.replay_table.is_none());
+    let mut json = serde_json::to_value(partition).unwrap();
+    json.as_object_mut().unwrap().remove("replay_table");
+    let old: pgmold::model::Partition = serde_json::from_value(json).unwrap();
+    assert!(old.replay_table.is_none());
+    let sql = generate_sql(&plan_migration(compute_diff(&Schema::new(), &target)));
+    assert!(sql.iter().any(|s| s.contains("PARTITION OF")));
 }
 
 #[tokio::test]

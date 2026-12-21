@@ -226,6 +226,7 @@ Use `pgmold dump` to create a baseline from a live database:
 
 ```bash
 # Export current database schema to SQL files
+mkdir -p schema
 pgmold dump -d postgres://localhost/mydb -o schema/baseline.sql
 
 # For specific schemas only
@@ -324,7 +325,7 @@ Output:
 }
 ```
 
-Drift detection compares SHA256 fingerprints of normalized schemas. Any difference triggers drift.
+Use `has_drift` and `differences` to check for schema drift. The fingerprints can differ even when there are no schema differences.
 
 ## Terraform Provider
 

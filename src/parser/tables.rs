@@ -36,6 +36,7 @@ pub(super) fn parse_create_table(
         schema: schema.to_string(),
         name: name.to_string(),
         columns: BTreeMap::new(),
+        column_order: Vec::new(),
         indexes: Vec::new(),
         primary_key: None,
         foreign_keys: Vec::new(),
@@ -55,6 +56,9 @@ pub(super) fn parse_create_table(
 
     for col_def in columns {
         let (column, maybe_sequence) = parse_column_with_serial(schema, name, col_def)?;
+        if !table.columns.contains_key(&column.name) {
+            table.column_order.push(column.name.clone());
+        }
         table.columns.insert(column.name.clone(), column);
         if let Some(seq) = maybe_sequence {
             sequences.push(seq);

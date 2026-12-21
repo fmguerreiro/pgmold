@@ -123,8 +123,9 @@ async fn drift_cli_detects_drift() {
         .output()
         .unwrap();
 
-    assert!(
-        !output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(1),
         "Should exit with code 1 when drift detected, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -142,10 +143,6 @@ async fn drift_cli_json_output() {
     let connection = PgConnection::new(&url).await.unwrap();
 
     sqlx::query(USERS_DDL)
-        .execute(connection.pool())
-        .await
-        .unwrap();
-    sqlx::query("ALTER TABLE users ADD COLUMN bio TEXT")
         .execute(connection.pool())
         .await
         .unwrap();
@@ -167,9 +164,36 @@ async fn drift_cli_json_output() {
         .output()
         .unwrap();
 
-    assert!(
-        output.status.success(),
-        "JSON mode should exit with code 0 even when drift detected, stderr: {}",
+    assert_eq!(output.status.code(), Some(0));
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("Output should be valid JSON");
+    assert_eq!(json["has_drift"].as_bool(), Some(false));
+    assert!(json["expected_fingerprint"].is_string());
+    assert!(json["actual_fingerprint"].is_string());
+    assert_eq!(json["differences"].as_array().unwrap().len(), 0);
+
+    sqlx::query("ALTER TABLE users ADD COLUMN bio TEXT")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+
+    let output = Command::cargo_bin("pgmold")
+        .unwrap()
+        .args([
+            "drift",
+            "--schema",
+            &schema_arg,
+            "--database",
+            &database_arg,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "JSON mode should exit with code 1 when drift detected, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);

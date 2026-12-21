@@ -9,6 +9,7 @@ Use `pgmold dump` to create a baseline from a live database, then manage all fut
 
 ```bash
 # Export current database schema to SQL
+mkdir -p schema
 pgmold dump -d postgres://localhost/mydb -o schema/baseline.sql
 
 # For specific schemas only

@@ -39,3 +39,17 @@ PostgreSQL does not rewrite names inside function source text.
 
 To rename an object that the flag does not support, such as a constraint, run
 the corresponding `ALTER ... RENAME` in PostgreSQL before updating the schema.
+
+### Catching unintended renames in CI
+
+Run `pgmold plan` in CI to preview schema changes without applying them:
+
+```bash
+pgmold plan -s sql:schema/ -d "$DATABASE_URL"
+```
+
+A plan can succeed even when it contains destructive operations. Review the
+output rather than relying on the exit status. If you see `DROP COLUMN entity_id`
+paired with `ADD COLUMN supplier_id` for an intended rename, add
+`--rename public.orders.entity_id:supplier_id` to the plan and review it again.
+`apply` blocks destructive operations by default.

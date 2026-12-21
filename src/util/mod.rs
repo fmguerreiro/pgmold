@@ -4,14 +4,111 @@ use std::sync::LazyLock;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, GroupByExpr, OrderBy, OrderByExpr,
-    OrderByKind, OrderByOptions, Query, Select, SetExpr, Statement,
+    visit_expressions_mut, BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderBy, OrderByExpr, OrderByKind,
+    OrderByOptions, Query, Select, SetExpr, Statement,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use thiserror::Error;
 
 use crate::model::{PartitionBound, PgType, Table};
+use crate::parser::util::{truncate_to_bytes_raw, PG_MAX_IDENTIFIER_LENGTH};
+
+/// Remove references to the parent relation when replaying expressions on a child.
+pub(crate) fn unqualify_table_columns(expression: &str, table: &Table) -> String {
+    let dialect = PostgreSqlDialect {};
+    let Ok(mut parser) = Parser::new(&dialect).try_with_sql(expression) else {
+        return expression.to_owned();
+    };
+    let Ok(mut parsed) = parser.parse_expr() else {
+        return expression.to_owned();
+    };
+    if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
+        return expression.to_owned();
+    }
+
+    let matches_ident = |ident: &Ident, name: &str| {
+        let value = truncate_to_bytes_raw(&ident.value, PG_MAX_IDENTIFIER_LENGTH);
+        if ident.quote_style.is_some() {
+            value == name
+        } else {
+            !name.bytes().any(|byte| byte.is_ascii_uppercase()) && value.eq_ignore_ascii_case(name)
+        }
+    };
+    let mut changed = false;
+    let _: std::ops::ControlFlow<()> = visit_expressions_mut(&mut parsed, |node| {
+        if let Expr::Function(call) = node {
+            if let ([name], FunctionArguments::List(list)) =
+                (call.name.0.as_slice(), &mut call.args)
+            {
+                if name.as_ident().is_some_and(|name| {
+                    name.quote_style.is_none() && name.value.eq_ignore_ascii_case("row")
+                }) {
+                    for index in (0..list.args.len()).rev() {
+                        let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(prefix)) =
+                            &list.args[index]
+                        else {
+                            continue;
+                        };
+                        let mut parts = prefix.0.iter().rev();
+                        let relation = parts.next().and_then(|part| part.as_ident());
+                        let schema_matches = parts.next().is_none_or(|part| {
+                            part.as_ident()
+                                .is_some_and(|name| matches_ident(name, &table.schema))
+                        });
+                        if schema_matches
+                            && relation.is_some_and(|name| matches_ident(name, &table.name))
+                        {
+                            let columns = table
+                                .column_order
+                                .iter()
+                                .filter(|name| table.columns.contains_key(*name))
+                                .chain(
+                                    table
+                                        .columns
+                                        .keys()
+                                        .filter(|name| !table.column_order.contains(name)),
+                                );
+                            list.args.splice(
+                                index..=index,
+                                columns.map(|name| {
+                                    FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(
+                                        Ident::with_quote('"', name),
+                                    )))
+                                }),
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else if let Expr::CompoundIdentifier(parts) = node {
+            let matches_parent = match parts.as_slice() {
+                [relation, _] => matches_ident(relation, &table.name),
+                [schema, relation, _] | [_, schema, relation, _] => {
+                    matches_ident(schema, &table.schema) && matches_ident(relation, &table.name)
+                }
+                _ => false,
+            };
+            if matches_parent {
+                if let Some(column) = parts.last().filter(|column| {
+                    matches_ident(column, "tableoid")
+                        || table.columns.keys().any(|name| matches_ident(column, name))
+                }) {
+                    *node = Expr::Identifier(column.clone());
+                    changed = true;
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    if changed {
+        parsed.to_string()
+    } else {
+        expression.to_owned()
+    }
+}
 
 /// Decodes a parsed `numeric`/`decimal` type's [`ExactNumberInfo`] into the
 /// canonical `(precision, scale)` pair. `numeric(p)` normalizes to scale 0 to
