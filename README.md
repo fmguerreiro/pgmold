@@ -226,6 +226,7 @@ Use `pgmold dump` to create a baseline from a live database:
 
 ```bash
 # Export current database schema to SQL files
+mkdir -p schema
 pgmold dump -d postgres://localhost/mydb -o schema/baseline.sql
 
 # For specific schemas only
