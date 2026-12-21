@@ -1994,6 +1994,7 @@ fn domain_round_trip_with_table_using_domain() {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: users_columns,
+            column_order: Vec::new(),
             primary_key: Some(PrimaryKey {
                 columns: vec!["id".to_string()],
             }),
@@ -6645,6 +6646,7 @@ fn dedup_check_constraint_name_does_not_panic_on_multibyte_collision() {
         schema: "public".to_string(),
         name: "t".to_string(),
         columns: BTreeMap::new(),
+        column_order: Vec::new(),
         primary_key: None,
         indexes: Vec::new(),
         foreign_keys: Vec::new(),

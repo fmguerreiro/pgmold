@@ -390,7 +390,17 @@ pub(super) fn diff_partitions(
         options,
         &from.partitions,
         &to.partitions,
-        |_key, partition| MigrationOp::CreatePartition(partition.clone()),
+        |_key, partition| {
+            let parent_key = qualified_name(&partition.parent_schema, &partition.parent_name);
+            let parent = if from.tables.contains_key(&parent_key)
+                || from.partitions.contains_key(&parent_key)
+            {
+                None
+            } else {
+                to.tables.get(&parent_key)
+            };
+            MigrationOp::CreatePartition(partition.for_create(parent))
+        },
         |ops, _key, from_partition, to_partition| {
             // PostgreSQL cannot ALTER a partition's bound or parent in place, and
             // drop+recreate would `DROP TABLE` the child (losing its rows), so a

@@ -3014,6 +3014,7 @@ mod tests {
             name: "refresh_tokens".to_string(),
             schema: "auth".to_string(),
             columns,
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: Some(PrimaryKey {
                 columns: vec!["id".to_string()],
@@ -3428,6 +3429,7 @@ mod tests {
             schema: "public".to_string(),
             name: "employees".to_string(),
             columns,
+            column_order: Vec::new(),
             indexes: vec![],
             primary_key: Some(PrimaryKey {
                 columns: vec!["id".to_string()],
@@ -4589,6 +4591,7 @@ mod tests {
             schema: "public".to_string(),
             parent_name: "events".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             bound: crate::model::PartitionBound::Range {
                 from: vec!["'2024-01-01'".to_string()],
                 to: vec!["'2025-01-01'".to_string()],
@@ -5407,6 +5410,7 @@ mod tests {
             schema: "public".to_string(),
             parent_name: "events".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             bound: crate::model::PartitionBound::Range {
                 from: vec!["'2024-01-01'".to_string()],
                 to: vec!["'2024-06-01'".to_string()],
@@ -6161,6 +6165,7 @@ mod tests {
             schema: "public".to_string(),
             parent_name: "orders".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             bound: crate::model::PartitionBound::Default,
             indexes: vec![],
             check_constraints: vec![],

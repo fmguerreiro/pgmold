@@ -44,7 +44,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use comments::{apply_comment_statement, CommentStatement};
@@ -108,6 +108,41 @@ pub fn parse_sql_string_with_strict(sql: &str, strict: bool) -> Result<Schema> {
     Ok(schema)
 }
 
+fn update_attached_orders(
+    schema: &mut Schema,
+    parent_schema: &str,
+    parent_name: &str,
+    mut update: impl FnMut(&mut Vec<String>),
+) {
+    if schema.partitions.is_empty() {
+        return;
+    }
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for partition in schema.partitions.values_mut() {
+        children
+            .entry((
+                partition.parent_schema.as_str(),
+                partition.parent_name.as_str(),
+            ))
+            .or_default()
+            .push((
+                (partition.schema.as_str(), partition.name.as_str()),
+                &mut partition.replay_table,
+            ));
+    }
+    let mut parents = vec![(parent_schema, parent_name)];
+    while let Some(parent) = parents.pop() {
+        if let Some(group) = children.remove(&parent) {
+            for (name, replay_table) in group {
+                if let Some(PartitionReplay::Pending(order)) = replay_table {
+                    update(order);
+                }
+                parents.push(name);
+            }
+        }
+    }
+}
+
 fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
     let preprocessed_sql = preprocess_sql(sql);
     let dialect = PostgreSqlDialect {};
@@ -125,8 +160,14 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
             Statement::CreateTable(ct) => {
                 let (table_schema, raw_table_name) = extract_qualified_name(&ct.name);
                 let table_name = truncate_identifier(&raw_table_name);
+                let key = qualified_name(&table_schema, &table_name);
+                if ct.if_not_exists
+                    && (schema.tables.contains_key(&key) || schema.partitions.contains_key(&key))
+                {
+                    continue;
+                }
 
-                if let Some(ref parent_table) = ct.partition_of {
+                if let Some(parent_table) = &ct.partition_of {
                     let (parent_schema, parent_name) =
                         extract_qualified_name_truncated(parent_table);
                     let bound = parse_for_values(&ct.for_values)?;
@@ -136,9 +177,9 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
                         parent_schema,
                         parent_name,
                         bound,
+                        replay_table: None,
                         indexes: Vec::new(),
                         check_constraints: Vec::new(),
-
                         owner: None,
                     };
                     let key = qualified_name(&table_schema, &table_name);
@@ -509,27 +550,49 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
                                 }
                             }
                         }
-                        AlterTableOperation::AddColumn { column_def, .. } => {
+                        AlterTableOperation::AddColumn {
+                            column_def,
+                            if_not_exists,
+                            ..
+                        } => {
+                            let column_name = truncated_ident(&column_def.name);
                             if let Some(table) = schema.tables.get_mut(&tbl_key) {
+                                if if_not_exists
+                                    && table.columns.contains_key(&column_name)
+                                {
+                                    continue;
+                                }
                                 let (column, seq_opt) =
                                     parse_column_with_serial(&tbl_schema, &tbl_name, &column_def)?;
+                                if !table.columns.contains_key(&column.name) {
+                                    table.column_order.push(column.name.clone());
+                                }
                                 table.columns.insert(column.name.clone(), column);
                                 if let Some(seq) = seq_opt {
                                     let seq_key = qualified_name(&seq.schema, &seq.name);
                                     schema.sequences.insert(seq_key, seq);
                                 }
                             }
+                            update_attached_orders(&mut schema, &tbl_schema, &tbl_name, |order| {
+                                if !order.contains(&column_name) {
+                                    order.push(column_name.clone());
+                                }
+                            });
                         }
                         AlterTableOperation::DropColumn { column_names, .. } => {
+                            let names_to_drop: Vec<String> = column_names
+                                .iter()
+                                .map(|n| truncate_identifier(unquote_ident(&n.value)))
+                                .collect();
                             if let Some(table) = schema.tables.get_mut(&tbl_key) {
-                                let names_to_drop: Vec<String> = column_names
-                                    .iter()
-                                    .map(|n| truncate_identifier(unquote_ident(&n.value)))
-                                    .collect();
                                 table
                                     .columns
                                     .retain(|name, _| !names_to_drop.contains(name));
+                                table.column_order.retain(|name| !names_to_drop.contains(name));
                             }
+                            update_attached_orders(&mut schema, &tbl_schema, &tbl_name, |order| {
+                                order.retain(|name| !names_to_drop.contains(name));
+                            });
                         }
                         AlterTableOperation::RenameTable { table_name } => {
                             let new_name = match table_name {
@@ -555,15 +618,24 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
                             old_column_name,
                             new_column_name,
                         } => {
+                            let old_name = truncated_ident(&old_column_name);
+                            let new_name = truncated_ident(&new_column_name);
+                            let rename = |order: &mut Vec<String>| {
+                                if old_name != new_name && order.contains(&old_name) {
+                                    order.retain(|name| name != &new_name);
+                                    if let Some(name) = order.iter_mut().find(|name| **name == old_name) {
+                                        *name = new_name.clone();
+                                    }
+                                }
+                            };
                             if let Some(table) = schema.tables.get_mut(&tbl_key) {
-                                let old_name = truncated_ident(&old_column_name);
-                                let new_name = truncated_ident(&new_column_name);
-
                                 if let Some(mut column) = table.columns.remove(&old_name) {
+                                    rename(&mut table.column_order);
                                     column.name = new_name.clone();
-                                    table.columns.insert(new_name, column);
+                                    table.columns.insert(new_name.clone(), column);
                                 }
                             }
+                            update_attached_orders(&mut schema, &tbl_schema, &tbl_name, rename);
                         }
                         AlterTableOperation::RenameConstraint { old_name, new_name } => {
                             let old_constraint_name =
@@ -599,13 +671,15 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
                                 extract_qualified_name_truncated(&partition_name);
                             let child_key = qualified_name(&child_schema, &child_name);
                             let bound = parse_for_values_required(&partition_bound)?;
-                            let owner = schema.tables.remove(&child_key).and_then(|t| t.owner);
+                            let child = schema.tables.remove(&child_key);
+                            let owner = child.as_ref().and_then(|table| table.owner.clone());
                             let partition = Partition {
                                 schema: child_schema,
                                 name: child_name,
                                 parent_schema: tbl_schema.clone(),
                                 parent_name: tbl_name.clone(),
                                 bound,
+                                replay_table: child.map(|table| PartitionReplay::Pending(table.column_order)),
                                 indexes: Vec::new(),
                                 check_constraints: Vec::new(),
                                 owner,

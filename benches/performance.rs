@@ -70,6 +70,7 @@ fn build_table(index: usize) -> Table {
         schema: "public".to_string(),
         name: format!("table_{index}"),
         columns,
+        column_order: Vec::new(),
         primary_key: None,
         indexes: vec![Index {
             name: format!("table_{index}_email_idx"),

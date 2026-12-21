@@ -338,6 +338,9 @@ pub struct Table {
     pub schema: String,
     pub name: String,
     pub columns: BTreeMap<String, Column>,
+    /// Column names in source order; absent in older or programmatically built models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_order: Vec<String>,
     pub indexes: Vec<Index>,
     pub primary_key: Option<PrimaryKey>,
     pub foreign_keys: Vec<ForeignKey>,
@@ -521,9 +524,80 @@ pub struct Partition {
     pub parent_schema: String,
     pub parent_name: String,
     pub bound: PartitionBound,
+    /// Child column order; replay is prepared only when creating the parent too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_table: Option<PartitionReplay>,
     pub indexes: Vec<Index>,
     pub check_constraints: Vec<CheckConstraint>,
     pub owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionReplay {
+    Pending(Vec<String>),
+    Ready(Box<Table>),
+}
+
+impl PartitionReplay {
+    pub(crate) fn order(&self) -> &[String] {
+        match self {
+            Self::Pending(order) => order,
+            Self::Ready(table) => &table.column_order,
+        }
+    }
+}
+
+impl Partition {
+    pub(crate) fn for_create(&self, parent: Option<&Table>) -> Self {
+        let mut partition = Self {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+            parent_schema: self.parent_schema.clone(),
+            parent_name: self.parent_name.clone(),
+            bound: self.bound.clone(),
+            replay_table: None,
+            indexes: self.indexes.clone(),
+            check_constraints: self.check_constraints.clone(),
+            owner: self.owner.clone(),
+        };
+        if let (Some(parent), Some(child)) = (parent, &self.replay_table) {
+            partition.set_replay_order(parent, child.order().to_vec());
+        }
+        partition
+    }
+
+    fn set_replay_order(&mut self, parent: &Table, order: Vec<String>) {
+        let matches_parent = if parent.column_order.is_empty() {
+            order.iter().eq(parent.columns.keys())
+        } else {
+            order == parent.column_order
+        };
+        if matches_parent
+            || order.len() != parent.columns.len()
+            || parent.columns.keys().any(|name| !order.contains(name))
+        {
+            self.replay_table = None;
+            return;
+        }
+        let mut table = parent.clone();
+        table.schema.clone_from(&self.schema);
+        table.name.clone_from(&self.name);
+        table.column_order = order;
+        table.primary_key = None;
+        table.indexes.clear();
+        table.foreign_keys.clear();
+        table.exclusion_constraints.clear();
+        table.partition_by = None;
+        for check in &mut table.check_constraints {
+            check.expression = crate::util::unqualify_table_columns(&check.expression, parent);
+        }
+        for column in table.columns.values_mut() {
+            if let Some(expression) = &mut column.generated {
+                *expression = crate::util::unqualify_table_columns(expression, parent);
+            }
+        }
+        self.replay_table = Some(PartitionReplay::Ready(Box::new(table)));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1417,7 +1491,14 @@ impl Schema {
 
     pub fn fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
-        let json = serde_json::to_string(self).expect("Schema must serialize");
+        let mut schema = self.clone();
+        for table in schema.tables.values_mut() {
+            table.column_order.clear();
+        }
+        for partition in schema.partitions.values_mut() {
+            partition.replay_table = None;
+        }
+        let json = serde_json::to_string(&schema).expect("Schema must serialize");
         let hash = Sha256::digest(json.as_bytes());
         hex::encode(hash)
     }
@@ -2274,6 +2355,7 @@ mod tests {
                 schema: "public".to_string(),
                 name: "users".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -2297,6 +2379,7 @@ mod tests {
                 schema: "public".to_string(),
                 name: "users".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -2481,6 +2564,7 @@ mod tests {
                 schema: "public".to_string(),
                 name: "users".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -2538,6 +2622,7 @@ mod tests {
             schema: "auth".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
@@ -2667,6 +2752,7 @@ mod tests {
                 schema: "public".to_string(),
                 name: "users".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -2690,6 +2776,7 @@ mod tests {
                 schema: "auth".to_string(),
                 name: "users".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -3201,6 +3288,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
@@ -3288,6 +3376,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users_2024".to_string(),
             parent_schema: "public".to_string(),
+            replay_table: None,
             parent_name: "users".to_string(),
             bound: PartitionBound::Default,
             indexes: Vec::new(),
@@ -3309,6 +3398,7 @@ mod tests {
             schema: "public".to_string(),
             name: truncated,
             parent_schema: "public".to_string(),
+            replay_table: None,
             parent_name: "users".to_string(),
             bound: PartitionBound::Default,
             indexes: Vec::new(),
@@ -3342,6 +3432,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
@@ -3361,6 +3452,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
@@ -3385,6 +3477,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
@@ -3415,6 +3508,7 @@ mod tests {
                 schema: "public".to_string(),
                 name: "users".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -3438,6 +3532,7 @@ mod tests {
                 schema: "public".to_string(),
                 name: "users".to_string(),
                 columns: BTreeMap::new(),
+                column_order: Vec::new(),
                 indexes: Vec::new(),
                 primary_key: None,
                 foreign_keys: Vec::new(),
@@ -3475,6 +3570,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
@@ -3503,6 +3599,7 @@ mod tests {
             schema: "public".to_string(),
             name: "users".to_string(),
             columns: BTreeMap::new(),
+            column_order: Vec::new(),
             indexes: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
