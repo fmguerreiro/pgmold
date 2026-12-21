@@ -4,6 +4,98 @@ use common::*;
 use assert_cmd::Command;
 
 #[tokio::test]
+async fn chinook_renames_preserve_playlist_rows_and_index() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    let chinook = include_str!("corpus/chinook_postgres.sql");
+    sqlx::raw_sql(chinook)
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO playlist (playlist_id, name) VALUES (7, 'Favorites');
+         INSERT INTO media_type (media_type_id) VALUES (1);
+         INSERT INTO track (track_id, name, media_type_id, milliseconds, unit_price)
+         VALUES (11, 'First track', 1, 1000, 0.99), (12, 'Second track', 1, 2000, 0.99);
+         INSERT INTO playlist_track VALUES (7, 11), (7, 12);",
+    )
+    .execute(connection.pool())
+    .await
+    .unwrap();
+
+    let index_oid = |name: &'static str| {
+        sqlx::query_scalar::<_, i64>("SELECT $1::regclass::oid::bigint")
+            .bind(name)
+            .fetch_one(connection.pool())
+    };
+    let old_index = index_oid("public.playlist_track_playlist_id_idx")
+        .await
+        .unwrap();
+
+    let desired = chinook
+        .replace(
+            "CREATE TABLE playlist_track\n",
+            "CREATE TABLE playlist_entry\n",
+        )
+        .replace("ALTER TABLE playlist_track ", "ALTER TABLE playlist_entry ")
+        .replace(" ON playlist_track ", " ON playlist_entry ")
+        .replace("playlist_id INT NOT NULL", "collection_id INT NOT NULL")
+        .replace("(playlist_id, track_id)", "(collection_id, track_id)")
+        .replace("FOREIGN KEY (playlist_id)", "FOREIGN KEY (collection_id)")
+        .replace(
+            "playlist_track_playlist_id_idx ON playlist_entry (playlist_id)",
+            "playlist_entry_collection_id_idx ON playlist_entry (collection_id)",
+        );
+    let schema = write_sql_temp_file(&desired);
+    let schema_arg = format!("sql:{}", schema.path().display());
+    let renames = [
+        "--rename",
+        "public.playlist_track:playlist_entry",
+        "--rename",
+        "public.playlist_track.playlist_id:collection_id",
+        "--rename",
+        "index:public.playlist_track.playlist_track_playlist_id_idx:playlist_entry_collection_id_idx",
+    ];
+    let run = |command, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pgmold"))
+            .env("PGMOLD_DATABASE_URL", &url)
+            .args([command, "--json", "--schema", &schema_arg])
+            .args(flags)
+            .assert()
+            .success()
+    };
+
+    let preview = run("plan", &renames);
+    let preview: serde_json::Value = serde_json::from_slice(&preview.get_output().stdout).unwrap();
+    let statements = preview["statements"].as_array().unwrap();
+    assert_eq!(statements.len(), 3, "{preview}");
+    assert!(
+        statements.iter().all(|statement| statement
+            .as_str()
+            .is_some_and(|sql| sql.contains(" RENAME "))),
+        "{preview}"
+    );
+    run("apply", &renames);
+
+    let rows: Vec<(i32, i32)> =
+        sqlx::query_as("SELECT collection_id, track_id FROM playlist_entry ORDER BY track_id")
+            .fetch_all(connection.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, [(7, 11), (7, 12)]);
+    assert_eq!(
+        index_oid("public.playlist_entry_collection_id_idx")
+            .await
+            .unwrap(),
+        old_index
+    );
+
+    let after = run("plan", &[]);
+    let after: serde_json::Value = serde_json::from_slice(&after.get_output().stdout).unwrap();
+    assert_eq!(after["statements"], serde_json::json!([]), "{after}");
+}
+
+#[tokio::test]
 async fn apply_renames_a_column_without_hiding_a_change_to_another_tables_view() {
     let (_container, url) = setup_postgres().await;
     let connection = PgConnection::new(&url).await.unwrap();
