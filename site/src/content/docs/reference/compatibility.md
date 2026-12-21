@@ -31,7 +31,7 @@ The full integration test suite runs against each version above. This covers:
 - Declarative partitioning (`PARTITION BY` / `PARTITION OF`)
 - Cross-schema foreign keys
 - Grants and default privileges
-- Drift detection via fingerprinting
+- Drift detection via schema comparison
 
 ## Running tests against a specific version
 
