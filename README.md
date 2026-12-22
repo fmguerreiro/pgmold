@@ -4,7 +4,20 @@
   <p>Define your PostgreSQL schema in plain SQL. Let pgmold write the migration.</p>
 </div>
 
-Edit a `CREATE TABLE` statement and pgmold generates the `ALTER TABLE` you need. Review the SQL before applying it, or [keep your existing migration runner](https://pgmold.dev/docs/guides/adopting/#integrating-with-existing-migration-systems) and generate numbered migration files.
+Add `email` to your schema:
+
+```diff
+-CREATE TABLE users (id bigint PRIMARY KEY);
++CREATE TABLE users (id bigint PRIMARY KEY, email text);
+```
+
+pgmold generates the migration:
+
+```sql
+ALTER TABLE "public"."users" ADD COLUMN "email" TEXT;
+```
+
+Review the SQL before applying it, or [keep your existing migration runner](https://pgmold.dev/docs/guides/adopting/#integrating-with-existing-migration-systems) and generate numbered migration files.
 
 pgmold warns when a migration could block reads or writes. By default, it refuses to drop tables or columns. In CI, you can [catch changes made directly to the database](https://pgmold.dev/docs/guides/ci-cd/).
 
@@ -19,12 +32,6 @@ echo 'CREATE TABLE users (id bigint PRIMARY KEY);' > before.sql
 echo 'CREATE TABLE users (id bigint PRIMARY KEY, email text);' > schema.sql
 
 pgmold diff --from sql:before.sql --to sql:schema.sql
-```
-
-The migration adds just the new column:
-
-```sql
-ALTER TABLE "public"."users" ADD COLUMN "email" TEXT;
 ```
 
 ## Use an existing database
