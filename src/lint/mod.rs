@@ -65,6 +65,23 @@ pub fn lint_migration_plan(ops: &[MigrationOp], options: &LintOptions) -> Vec<Li
     results
 }
 
+pub fn lint_set_not_null(op: &MigrationOp) -> Option<LintResult> {
+    match op {
+        MigrationOp::AlterColumn {
+            table,
+            column,
+            changes,
+        } if changes.nullable == Some(false) => Some(LintResult {
+            rule: "warn_set_not_null",
+            severity: LintSeverity::Warning,
+            message: format!(
+                "Setting column {table}.{column} to NOT NULL may fail if existing rows have NULL values"
+            ),
+        }),
+        _ => None,
+    }
+}
+
 pub fn lint_required_column_additions(
     ops: &[MigrationOp],
 ) -> impl Iterator<Item = LintResult> + '_ {
@@ -238,15 +255,7 @@ fn lint_op(op: &MigrationOp, options: &LintOptions) -> Vec<LintResult> {
                 }
             }
 
-            if changes.nullable == Some(false) {
-                results.push(LintResult {
-                    rule: "warn_set_not_null",
-                    severity: LintSeverity::Warning,
-                    message: format!(
-                        "Setting column {table}.{column} to NOT NULL may fail if existing rows have NULL values"
-                    ),
-                });
-            }
+            results.extend(lint_set_not_null(op));
         }
 
         MigrationOp::DropView { name, materialized } => {

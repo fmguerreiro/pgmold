@@ -181,6 +181,40 @@ async fn plan_json_output_valid() {
     );
 }
 
+#[tokio::test]
+async fn plan_json_warns_only_when_setting_not_null() {
+    let (_container, url) = setup_postgres().await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    pool.execute(
+        "CREATE TABLE widgets (id integer PRIMARY KEY, name text, description text NOT NULL)",
+    )
+    .await
+    .unwrap();
+    pool.execute("INSERT INTO widgets VALUES (1, NULL, 'present')")
+        .await
+        .unwrap();
+    let schema_file = write_sql_temp_file(
+        "CREATE TABLE widgets (id integer PRIMARY KEY, name text NOT NULL, description text);",
+    );
+    let schema_arg = format!("sql:{}", schema_file.path().display());
+    let result = pgmold()
+        .args(["plan", "--json", "--schema", &schema_arg])
+        .env("PGMOLD_DATABASE_URL", &url)
+        .assert()
+        .success();
+    let parsed: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let statements = parsed["statements"].as_array().unwrap();
+    assert!(statements.iter().any(|s| s
+        .as_str()
+        .unwrap()
+        .contains("ALTER COLUMN \"description\" DROP NOT NULL")));
+    let warnings = parsed["migration_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("public.widgets.name"));
+    assert!(warning.contains("fail if existing rows have NULL"));
+}
+
 // ── Diff command ─────────────────────────────────────────────────────────────
 
 #[test]

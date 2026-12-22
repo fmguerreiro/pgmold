@@ -13,8 +13,8 @@ use pgmold::expand_contract::expand_operations;
 use pgmold::filter::{filter_by_target_schemas, filter_schema, Filter, ObjectType};
 use pgmold::lint::locks::{detect_lock_hazards, LockWarning};
 use pgmold::lint::{
-    has_errors, lint_migration_plan, lint_required_column_additions, lint_schema, LintOptions,
-    LintResult, LintSeverity,
+    has_errors, lint_migration_plan, lint_required_column_additions, lint_schema,
+    lint_set_not_null, LintOptions, LintResult, LintSeverity,
 };
 use pgmold::migrate::{find_next_migration_number, generate_migration_filename};
 use pgmold::model::Schema;
@@ -794,6 +794,7 @@ pub async fn run() -> Result<()> {
                         .rename_warnings
                         .into_iter()
                         .chain(lint_required_column_additions(&ops))
+                        .chain(ops.iter().filter_map(lint_set_not_null))
                         .map(|warning| warning.message)
                         .collect();
                     print_json(&output)?;
