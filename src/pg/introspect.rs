@@ -200,6 +200,7 @@ pub async fn introspect_schema(
         }
     }
 
+    crate::online::exclude_internal(connection, &mut schema).await?;
     Ok(schema)
 }
 

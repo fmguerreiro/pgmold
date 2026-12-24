@@ -23,6 +23,21 @@ impl PgConnection {
         Ok(PgConnection { pool })
     }
 
+    pub(crate) fn for_online_plan(&self, timeout_ms: u64) -> Self {
+        // Introspection uses pooled sessions, not the session holding the writer lock.
+        let options = self
+            .pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("lock_timeout", format!("{timeout_ms}ms"))]);
+        Self {
+            pool: PgPoolOptions::new()
+                .max_connections(5)
+                .connect_lazy_with(options),
+        }
+    }
+
     pub fn pool(&self) -> &Pool<Postgres> {
         &self.pool
     }

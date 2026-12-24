@@ -22,7 +22,7 @@ pgmold plan -s sql:schema.sql -d postgres://localhost/mydb
 | `--exclude-types <TYPES>` | Exclude these object types (comma-separated) |
 | `--include-extension-objects` | Include objects owned by extensions |
 | `--reverse` | Generate rollback plan (reverse direction) |
-| `--zero-downtime` | Generate expand/contract phased migration plan |
+| `--zero-downtime` | Preview a supported [online migration](#pgmold-online) |
 | `--validate <URL>` | Validate migration against a temporary database first |
 | `--manage-ownership` | Include ownership management (`ALTER ... OWNER TO`) |
 | `--no-manage-grants` | Disable grant/revoke management |
@@ -55,6 +55,80 @@ pgmold apply -s sql:schema.sql -d postgres://localhost/mydb
 | `--exclude-grants-for-role <ROLE>` | Exclude grants for a specific role (repeatable) |
 | `-v, --verbose` | Log each statement execution and result |
 | `--json` | JSON output |
+
+## pgmold online
+
+Run an opt-in online migration on PostgreSQL 15 or later. The operator must be trusted to run DDL and supply SQL expressions. Preview and start accept one supported change family on one ordinary, unpartitioned, non-inherited table; unsupported combinations and dependencies fail rather than falling back to ordinary apply. Upgrade or disable older migration jobs that do not take pgmold's lock, and stop independent DDL against affected objects during the migration.
+
+For a column rename, put the target shape in `schema.sql`, including any supported dependent policy changes:
+
+```bash
+export PGMOLD_DATABASE_URL=postgres://localhost/mydb
+pgmold plan --zero-downtime -s sql:schema.sql \
+  --rename public.orders.entity_id:supplier_id --role app --json
+pgmold online start -s sql:schema.sql \
+  --rename public.orders.entity_id:supplier_id --role app --json
+pgmold online status --json
+```
+
+Review the preview before starting. Start advances to `ready` when copying, index building and validation succeed. Save the ID from the output or status. For a view-based migration, reconnect new application pools using the returned `search_path`; use unqualified table names so they resolve through the versioned view. Verify grants and row-level security for each application role. Existing connections, prepared statements and schema-qualified queries do not automatically switch. In a rename, old and new names address the same physical column; its physical name changes only on completion.
+
+Use explicit columns for `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `RETURNING`. A role's view projects only columns it can read. Do not rely on `SELECT *`, positional inserts or column order: copies add internal columns and a converted column moves to the end of the table. Test the application's queries against the view before deploying. Use direct or session-pooled connections for pgmold so its advisory lock stays on one database session.
+
+Once old clients have stopped using the old interface and their pools have drained:
+
+```bash
+pgmold online complete --id "$ID" --drained --json
+```
+
+Reconnect new clients to the base schema, drain every connection still using the versioned view, and remove the view:
+
+```bash
+pgmold online cleanup --id "$ID" --drained --json
+pgmold plan -s sql:schema.sql --json
+```
+
+The ordinary plan should be empty. `--drained` is the operator's confirmation; pgmold does not drain clients. To abandon a migration while rollback is still safe, first drain new clients, then run `pgmold online rollback --id "$ID" --drained --json` and check an ordinary plan against the original schema.
+
+### Supported changes
+
+All rows require PostgreSQL 15 or later and use the lock timeout below. The preview is authoritative for a particular schema; existing dependencies and privileges can further restrict these forms.
+
+| Change | Application and schema prerequisites | Last safe rollback point |
+|--------|--------------------------------------|--------------------------|
+| Column or table rename | Explicit `--rename` and at least one `--role`; clients switch to the versioned view. Dependent operations must be supported by the rename planner. | Before `complete` |
+| Add CHECK or foreign key, or set an existing column NOT NULL | Existing rows must pass validation; new writes must satisfy the installed constraint. | Before `complete` |
+| Add, drop or rename ordinary indexes | Concurrent builds use the database's default tablespace and exclude partial, expression and constraint-backed indexes. You cannot drop or replace a replica identity index. A drop is irreversible from start. | Before `complete` for builds or renames; before start for drops |
+| Convert one column from text to UUID | Supply reversible `--forward` and `--reverse-expression` expressions containing `$value`; all values and writes must round-trip. No source default or nullability change. | Before `complete` |
+| Add one required column | Supply `--populate` producing non-null values; old writes must remain compatible. | Before `ready`, before the new interface is exposed |
+
+Conversions and required-column additions require a stable primary key and at least one `--role`. They use a trigger and batches and reject row-level security, rules and existing triggers. The changed column cannot be generated. Conversion supports only simple non-constraint indexes on the converted column.
+
+For text to UUID, use `--forward '$value::uuid' --reverse-expression '$value::text'`. Existing text must already match PostgreSQL's canonical UUID spelling. For a required column, use a non-null string, numeric or boolean literal, optionally cast to a supported built-in type, for example `--populate "'legacy'::text"`. Until completion, the trigger also fills nulls on writes.
+
+### Options
+
+`plan --zero-downtime` and `online start` accept `-s, --schema <SOURCE>` (repeatable), `-d, --database <URL>` (or `PGMOLD_DATABASE_URL`), `--target-schemas <LIST>`, and the following:
+
+| Flag | Description |
+|------|-------------|
+| `--rename <FROM:TO>` | Explicit table, column or index rename; repeatable |
+| `--role <ROLE>` | Repeat for each unprivileged application role. Listed roles must not inherit each other's views or have `pg_read_all_data` or `pg_write_all_data`. |
+| `--forward <EXPR>` | Forward conversion expression containing `$value` |
+| `--reverse-expression <EXPR>` | Reverse conversion expression containing `$value` |
+| `--populate <EXPR>` | Expression to populate a required column |
+| `--batch-size <ROWS>` | Maximum rows per copy batch; default 500 |
+| `--batch-delay-ms <MS>` | Delay between copy batches; default 0 |
+| `--lock-timeout-ms <MS>` | PostgreSQL lock wait timeout; default 1000 ms |
+| `--json` | Machine-readable output |
+
+The timeout bounds individual PostgreSQL lock waits, not total migration duration or concurrent index build time. Choose a budget appropriate for the application, and stop if lock waits, write failures or data validation exceed it. `--zero-downtime` preview cannot be combined with reverse, filtering, grant, destructive or validation options.
+
+### Interrupted migrations
+
+Use `pgmold online status --json` to inspect the current ID, phase, next action, copied row count and view `search_path`. If start or a response was interrupted, inspect status before retrying; resume in-progress copying, indexing or validation with `pgmold online resume --id "$ID" --json`. If rollback is interrupted, repeat the rollback command. Completion, cleanup and rollback can be repeated after a lost acknowledgment; stale IDs and incompatible phases are rejected.
+
+If validation fails, repair the data and resume, or roll back if the operation still permits it. A failed concurrent index build may leave an invalid index: inspect it, establish that it belongs to this migration, remove it manually, and resume. If pgmold reports unexpected catalog changes or an object collision, stop and investigate rather than deleting unknown objects or editing `_pgmold` metadata. Rollback after `ready` is not available for a required-column addition, and rollback is unavailable for an index drop after start.
 
 ## pgmold diff
 

@@ -1,0 +1,270 @@
+mod catalog;
+mod constraint;
+mod copy;
+mod execute;
+mod index;
+mod rename;
+mod state;
+
+use crate::diff::{MigrationOp, Rename};
+use crate::filter::{filter_by_target_schemas, Filter};
+use crate::pg::connection::PgConnection;
+use crate::plan::{compute_migration_plan, MigrationPlan, PlanOptions};
+use crate::provider::load_schema_from_sources;
+use anyhow::{bail, ensure, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection as Session;
+use state::State;
+
+pub(crate) use catalog::exclude_internal;
+pub use execute::action;
+pub use state::{active, begin_apply, status};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Options {
+    pub forward: Option<String>,
+    pub reverse: Option<String>,
+    pub populate: Option<String>,
+    pub roles: Vec<String>,
+    pub batch_size: i64,
+    pub batch_delay_ms: u64,
+    pub lock_timeout_ms: u64,
+}
+
+struct Context<'a> {
+    migration: &'a MigrationPlan,
+    options: &'a Options,
+    db: &'a mut Session,
+    version: &'a str,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Plan {
+    kind: String,
+    schema: String,
+    table: String,
+    search_path: Option<String>,
+    version_schemas: Vec<String>,
+    install: Vec<String>,
+    batch: Option<String>,
+    indexes: Vec<IndexStep>,
+    validate: Vec<String>,
+    expose: Vec<String>,
+    complete: Vec<String>,
+    rollback: Vec<String>,
+    cleanup: Vec<String>,
+    rollback_until: String,
+    details: Vec<String>,
+    changed_columns: Vec<String>,
+    internal_columns: Vec<String>,
+    internal_triggers: Vec<String>,
+    internal_constraints: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IndexStep {
+    schema: String,
+    table: String,
+    name: String,
+    create: Option<String>,
+    drop_sql: String,
+    oid: Option<i64>,
+    definition: String,
+}
+
+fn qi(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+fn q(schema: &str, name: &str) -> String {
+    format!("{}.{}", qi(schema), qi(name))
+}
+fn lit(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+async fn classify(ctx: &mut Context<'_>) -> Result<Plan> {
+    use MigrationOp::*;
+    let ops = &ctx.migration.ops;
+    let opts = ctx.options;
+    ensure!(!ops.is_empty(), "no changes to migrate");
+    ensure!(
+        ctx.migration.rename_warnings.is_empty(),
+        "stale rename: {:?}",
+        ctx.migration.rename_warnings
+    );
+    let rename = ops
+        .iter()
+        .any(|op| matches!(op, RenameColumn { .. } | RenameTable { .. }));
+    let copy = ops.iter().any(|op| match op {
+        AlterColumn { changes, .. } => changes.data_type.is_some(),
+        AddColumn { column, .. } => !column.nullable,
+        _ => false,
+    });
+    ensure!(
+        copy || (opts.forward.is_none() && opts.reverse.is_none() && opts.populate.is_none()),
+        "conversion or population rule without a matching column change"
+    );
+    if rename || copy {
+        ensure!(
+            !opts.roles.is_empty(),
+            "specify --role for each application role using the new view"
+        );
+    } else {
+        ensure!(opts.roles.is_empty(), "--role requires a version view");
+    }
+    let mut plan = if rename {
+        rename::plan(ctx).await?
+    } else if copy {
+        copy::plan(ctx).await?
+    } else if ops
+        .iter()
+        .all(|op| matches!(op, AddIndex { .. } | DropIndex { .. } | RenameIndex { .. }))
+    {
+        index::plan(ctx).await?
+    } else if ops.iter().all(|op| {
+        matches!(
+            op,
+            AddCheckConstraint { .. } | AddForeignKey { .. } | AlterColumn { .. }
+        )
+    }) {
+        constraint::plan(ctx).await?
+    } else {
+        bail!("unsupported online operations; split the migration or specify an explicit rename: {ops:?}")
+    };
+    let ordinary: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_class c WHERE c.oid=to_regclass($1) AND c.relkind='r' AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid))")
+        .bind(q(&plan.schema,&plan.table)).fetch_one(&mut *ctx.db).await?;
+    ensure!(
+        ordinary,
+        "online changes require an ordinary, non-inherited, unpartitioned table"
+    );
+    if rename || copy {
+        plan.search_path = Some(format!(
+            "pg_catalog, {}, {}, pg_temp",
+            plan.version_schemas
+                .iter()
+                .map(|s| qi(s))
+                .collect::<Vec<_>>()
+                .join(", "),
+            qi(&plan.schema)
+        ));
+    }
+    Ok(plan)
+}
+
+fn identity(
+    target: &str,
+    schemas: &[String],
+    renames: &[Rename],
+    options: &Options,
+) -> Result<String> {
+    let bytes = serde_json::to_vec(&(target, schemas, format!("{renames:?}"), options))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+struct Request<'a> {
+    sources: &'a [String],
+    schemas: &'a [String],
+    renames: Vec<Rename>,
+    options: Options,
+}
+
+impl Request<'_> {
+    async fn compile(self, connection: &PgConnection, db: &mut Session) -> Result<State> {
+        let planning = connection.for_online_plan(self.options.lock_timeout_ms);
+        let migration = compute_migration_plan(
+            self.sources,
+            &planning,
+            self.schemas,
+            &Filter::new(&[], &[], &[], &[])?,
+            &PlanOptions {
+                manage_grants: true,
+                renames: self.renames.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let target = migration.target_schema.fingerprint();
+        let key = identity(&target, self.schemas, &self.renames, &self.options)?;
+        let version = format!("pgmold_v_{}", &key[..16]);
+        let plan = classify(&mut Context {
+            migration: &migration,
+            options: &self.options,
+            db,
+            version: &version,
+        })
+        .await?;
+        Ok(State::new(
+            plan,
+            self.options,
+            key,
+            migration.current_schema.fingerprint(),
+            target,
+        ))
+    }
+}
+
+pub async fn preview(
+    connection: &PgConnection,
+    sources: &[String],
+    schemas: &[String],
+    renames: Vec<Rename>,
+    options: Options,
+) -> Result<Value> {
+    let mut db = state::session(connection, false).await?;
+    ensure!(
+        state::load(&mut db).await?.is_none_or(|s| !s.active()),
+        "migration active; use status"
+    );
+    state::configure(&mut db, &options).await?;
+    let state = Request {
+        sources,
+        schemas,
+        renames,
+        options,
+    }
+    .compile(connection, &mut db)
+    .await?;
+    Ok(serde_json::to_value(state.plan)?)
+}
+
+pub async fn start(
+    connection: &PgConnection,
+    sources: &[String],
+    schemas: &[String],
+    renames: Vec<Rename>,
+    options: Options,
+) -> Result<Value> {
+    let mut db = state::session(connection, true).await?;
+    state::configure(&mut db, &options).await?;
+    let prior = state::load(&mut db).await?;
+    let mut state = if let Some(current) = prior.filter(|s| s.active()) {
+        let target = filter_by_target_schemas(&load_schema_from_sources(sources)?, schemas);
+        ensure!(
+            current.key == identity(&target.fingerprint(), schemas, &renames, &options)?,
+            "migration {} is active with a different plan",
+            current.id
+        );
+        current.check_catalog(&mut db).await?;
+        ensure!(
+            current.phase != "rolling_back",
+            "rollback in progress; retry rollback"
+        );
+        current
+    } else {
+        let mut state = Request {
+            sources,
+            schemas,
+            renames,
+            options,
+        }
+        .compile(connection, &mut db)
+        .await?;
+        state.install(&mut db).await?;
+        state
+    };
+    state.advance(&mut db).await?;
+    state::release(db).await?;
+    Ok(state.report())
+}
