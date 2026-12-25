@@ -1,0 +1,188 @@
+use super::{
+    index,
+    state::{self, State},
+    Session,
+};
+use crate::pg::connection::PgConnection;
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
+use sqlx::Connection;
+use std::time::Duration;
+
+async fn statements(db: &mut Session, sql: &[String]) -> Result<()> {
+    for statement in sql {
+        sqlx::query(statement).execute(&mut *db).await?;
+    }
+    Ok(())
+}
+
+impl State {
+    async fn checkpoint(&mut self, db: &mut Session, phase: &str) -> Result<()> {
+        if self.phase.is_empty() || matches!(phase, "cleaned" | "rolled_back") {
+            state::mark_activity(db, self.phase.is_empty()).await?;
+        }
+        if matches!(phase, "ready" | "completed") {
+            self.check_roles(db).await?;
+        }
+        self.phase = phase.into();
+        self.catalog = self.snapshot(db).await?;
+        self.save(db).await
+    }
+
+    pub async fn install(&mut self, db: &mut Session) -> Result<()> {
+        let mut tx = db.begin().await?;
+        self.id = state::initialize(&mut tx).await?;
+        self.table_oid = sqlx::query_scalar("SELECT $1::regclass::oid::bigint")
+            .bind(super::q(&self.plan.schema, &self.plan.table))
+            .fetch_one(&mut *tx)
+            .await?;
+        statements(&mut tx, &self.plan.install).await?;
+        let phase = if self.plan.batch.is_some() {
+            "copying"
+        } else if !self.plan.indexes.is_empty() {
+            "indexing"
+        } else if !self.plan.validate.is_empty() {
+            "validating"
+        } else {
+            statements(&mut tx, &self.plan.expose).await?;
+            "ready"
+        };
+        self.checkpoint(&mut tx, phase).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn copy(&mut self, db: &mut Session) -> Result<()> {
+        let batch = self.plan.batch.as_deref().context("missing batch SQL")?;
+        loop {
+            let mut tx = db.begin().await?;
+            let (count, last_key): (i64, Option<String>) = sqlx::query_as(batch)
+                .bind(&self.last_key)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| anyhow::anyhow!("batch after {} rows failed ({}); check locks and repair non-reversible values before resume", self.rows, e.as_database_error().and_then(|e| e.code()).unwrap_or_default()))?;
+            if count == 0 {
+                self.check_catalog(&mut tx).await?;
+                let next = if self.plan.indexes.is_empty() {
+                    "validating"
+                } else {
+                    "indexing"
+                };
+                self.checkpoint(&mut tx, next).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+            self.rows += count as u64;
+            self.last_key = last_key;
+            self.save(&mut tx).await?;
+            tx.commit().await?;
+            if self.options.batch_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.options.batch_delay_ms)).await;
+            }
+        }
+    }
+
+    async fn indexes(&mut self, db: &mut Session) -> Result<()> {
+        while let Some(step) = self.plan.indexes.get_mut(self.cursor) {
+            index::run(db, step).await?;
+            self.check_catalog(db).await?;
+            self.cursor += 1;
+            self.checkpoint(db, "indexing").await?;
+        }
+        self.checkpoint(db, "validating").await
+    }
+
+    pub async fn advance(&mut self, db: &mut Session) -> Result<()> {
+        if self.phase == "copying" {
+            self.copy(db).await?;
+        }
+        if self.phase == "indexing" {
+            self.indexes(db).await?;
+        }
+        if self.phase == "validating" {
+            let mut tx = db.begin().await?;
+            self.check_catalog(&mut tx).await?;
+            if let Err(err) = statements(&mut tx, &self.plan.validate).await {
+                if self.plan.batch.is_some() {
+                    bail!("copy validation failed; check data and locks, then resume");
+                }
+                return Err(
+                    err.context("validation failed; repair existing rows and resume or roll back")
+                );
+            }
+            statements(&mut tx, &self.plan.expose).await?;
+            self.checkpoint(&mut tx, "ready").await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    async fn rollback(&mut self, db: &mut Session) -> Result<()> {
+        ensure!(self.can_rollback(), "rollback is no longer safe");
+        if !self.plan.indexes.is_empty() && self.phase != "copying" {
+            if self.phase != "rolling_back" {
+                // Include a possible build committed immediately before disconnect.
+                if let Some(step) = self.plan.indexes.get_mut(self.cursor) {
+                    index::reconcile(db, step).await?;
+                    self.cursor += usize::from(step.oid.is_some());
+                }
+                self.checkpoint(db, "rolling_back").await?;
+            }
+            while self.cursor > 0 {
+                index::drop_owned(db, &self.plan.indexes[self.cursor - 1]).await?;
+                self.check_catalog(db).await?;
+                self.cursor -= 1;
+                self.checkpoint(db, "rolling_back").await?;
+            }
+        }
+        self.finish(db, "rolled_back").await
+    }
+
+    async fn finish(&mut self, db: &mut Session, next: &str) -> Result<()> {
+        let mut tx = db.begin().await?;
+        let sql = match next {
+            "completed" => &self.plan.complete,
+            "rolled_back" => &self.plan.rollback,
+            "cleaned" => &self.plan.cleanup,
+            _ => unreachable!(),
+        };
+        statements(&mut tx, sql).await?;
+        self.checkpoint(&mut tx, next).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+pub async fn action(
+    connection: &PgConnection,
+    id: &str,
+    action: &str,
+    drained: bool,
+) -> Result<Value> {
+    let mut db = state::session(connection, true).await?;
+    let mut state = state::load(&mut db).await?.context("no online migration")?;
+    ensure!(state.id == id, "stale migration ID; check online status");
+    ensure!(
+        drained || action == "resume",
+        "confirm clients have left the old interface with --drained"
+    );
+    state::configure(&mut db, &state.options).await?;
+    if state.active() {
+        state.check_catalog(&mut db).await?;
+    }
+    match (action, state.phase.as_str()) {
+        ("complete", "completed") | ("cleanup", "cleaned") | ("rollback", "rolled_back") => (),
+        ("resume", "copying" | "indexing" | "validating" | "ready") => {
+            state.advance(&mut db).await?
+        }
+        ("complete", "ready") => state.finish(&mut db, "completed").await?,
+        ("cleanup", "completed") => state.finish(&mut db, "cleaned").await?,
+        ("rollback", _) => state.rollback(&mut db).await?,
+        _ => bail!(
+            "cannot {action} during {}; check online status",
+            state.phase
+        ),
+    }
+    state::release(db).await?;
+    Ok(state.report())
+}

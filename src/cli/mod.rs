@@ -9,7 +9,6 @@ use pgmold::check::{check_schema, has_errors as check_has_errors, IssueSeverity}
 use pgmold::diff::{compute_diff, planner::plan_migration_checked, MigrationOp, Rename};
 use pgmold::drift::detect_drift;
 use pgmold::dump::{generate_dump, generate_split_dump};
-use pgmold::expand_contract::expand_operations;
 use pgmold::filter::{filter_by_target_schemas, filter_schema, Filter, ObjectType};
 use pgmold::lint::locks::{detect_lock_hazards, LockWarning};
 use pgmold::lint::{
@@ -18,6 +17,7 @@ use pgmold::lint::{
 };
 use pgmold::migrate::{find_next_migration_number, generate_migration_filename};
 use pgmold::model::Schema;
+use pgmold::online;
 use pgmold::pg::connection::PgConnection;
 use pgmold::pg::introspect::introspect_schema;
 use pgmold::pg::sqlgen::generate_sql;
@@ -40,6 +40,8 @@ struct PlanOutput {
     idempotent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     residual_ops_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_migration: Option<String>,
 }
 
 impl PlanOutput {
@@ -63,20 +65,9 @@ impl PlanOutput {
             validated: validation.map(|v| v.success),
             idempotent: validation.map(|v| v.idempotent),
             residual_ops_count: validation.map(|v| v.residual_ops.len()),
+            active_migration: None,
         }
     }
-}
-
-#[derive(Serialize)]
-struct PhasedPlanOutput {
-    expand: PhaseOutput,
-    backfill: PhaseOutput,
-    contract: PhaseOutput,
-}
-
-#[derive(Serialize)]
-struct PhaseOutput {
-    statements: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +76,8 @@ struct DriftOutput {
     expected_fingerprint: String,
     actual_fingerprint: String,
     differences: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_migration: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -211,6 +204,123 @@ impl FilterArgs {
     }
 }
 
+#[derive(Args)]
+struct OnlineOptions {
+    /// Forward conversion expression
+    #[arg(long)]
+    forward: Option<String>,
+    /// Reverse conversion expression
+    #[arg(long)]
+    reverse_expression: Option<String>,
+    /// Expression used to populate a required column
+    #[arg(long)]
+    populate: Option<String>,
+    /// Application role granted access to the versioned view
+    #[arg(long)]
+    role: Vec<String>,
+    /// Maximum rows per backfill batch
+    #[arg(long)]
+    batch_size: Option<i64>,
+    /// Delay between batches in milliseconds
+    #[arg(long)]
+    batch_delay_ms: Option<u64>,
+    /// Lock timeout in milliseconds
+    #[arg(long)]
+    lock_timeout_ms: Option<u64>,
+}
+
+impl OnlineOptions {
+    fn supplied(&self) -> bool {
+        self.forward.is_some()
+            || self.reverse_expression.is_some()
+            || self.populate.is_some()
+            || !self.role.is_empty()
+            || self.batch_size.is_some()
+            || self.batch_delay_ms.is_some()
+            || self.lock_timeout_ms.is_some()
+    }
+
+    fn into_options(self) -> online::Options {
+        online::Options {
+            forward: self.forward,
+            reverse: self.reverse_expression,
+            populate: self.populate,
+            roles: self.role,
+            batch_size: self.batch_size.unwrap_or(500),
+            batch_delay_ms: self.batch_delay_ms.unwrap_or(0),
+            lock_timeout_ms: self.lock_timeout_ms.unwrap_or(1000),
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum OnlineCommand {
+    /// Validate and start an online migration
+    Start {
+        #[arg(long, short = 's', required = true)]
+        schema: Vec<String>,
+        #[arg(long, short = 'd', env = "PGMOLD_DATABASE_URL")]
+        database: String,
+        #[arg(long, default_value = "public", value_delimiter = ',')]
+        target_schemas: Vec<String>,
+        #[arg(long)]
+        rename: Vec<Rename>,
+        #[command(flatten)]
+        options: OnlineOptions,
+        #[arg(long, short = 'j')]
+        json: bool,
+    },
+    /// Show the current online migration
+    Status {
+        #[arg(long, short = 'd', env = "PGMOLD_DATABASE_URL")]
+        database: String,
+        #[arg(long, short = 'j')]
+        json: bool,
+    },
+    /// Resume an interrupted migration
+    Resume {
+        #[arg(long, short = 'd', env = "PGMOLD_DATABASE_URL")]
+        database: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long, short = 'j')]
+        json: bool,
+    },
+    /// Complete a migration after old clients drain
+    Complete {
+        #[arg(long, short = 'd', env = "PGMOLD_DATABASE_URL")]
+        database: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        drained: bool,
+        #[arg(long, short = 'j')]
+        json: bool,
+    },
+    /// Roll back after new clients drain
+    Rollback {
+        #[arg(long, short = 'd', env = "PGMOLD_DATABASE_URL")]
+        database: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        drained: bool,
+        #[arg(long, short = 'j')]
+        json: bool,
+    },
+    /// Remove the retained versioned view after clients drain
+    Cleanup {
+        #[arg(long, short = 'd', env = "PGMOLD_DATABASE_URL")]
+        database: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        drained: bool,
+        #[arg(long, short = 'j')]
+        json: bool,
+    },
+}
+
 /// Shared grant/ownership management options
 #[derive(Args)]
 struct GrantArgs {
@@ -287,16 +397,18 @@ enum Commands {
         #[arg(long)]
         reverse: bool,
         /// Rename a table (schema.old:new), column (schema.table.old:new), or index (index:schema.table.old:new). Repeat as needed.
-        #[arg(long, conflicts_with = "zero_downtime")]
+        #[arg(long)]
         rename: Vec<Rename>,
         #[command(flatten)]
         filter: FilterArgs,
         /// Output plan as JSON for CI integration
         #[arg(long, short = 'j')]
         json: bool,
-        /// Generate zero-downtime migration plan with expand/contract phases
+        /// Preview a supported online migration and its execution phases
         #[arg(long)]
         zero_downtime: bool,
+        #[command(flatten)]
+        online_options: OnlineOptions,
         #[command(flatten)]
         grants: GrantArgs,
         /// Allow destructive operations (DROP TABLE, DROP COLUMN, etc.) during --validate
@@ -444,6 +556,12 @@ enum Commands {
         json: bool,
     },
 
+    /// Manage an online migration
+    Online {
+        #[command(subcommand)]
+        command: OnlineCommand,
+    },
+
     /// Describe available commands, object types, providers, and filters (for agent introspection)
     Describe {
         /// Describe a specific command (e.g., "plan", "apply")
@@ -457,6 +575,68 @@ fn print_json(value: &impl Serialize) -> Result<()> {
         .map_err(|e| anyhow!("Failed to serialize JSON output: {e}"))?;
     println!("{output}");
     Ok(())
+}
+
+fn online_result(result: Result<serde_json::Value>, json: bool) -> Result<()> {
+    match result {
+        Ok(value) if json => print_json(&value),
+        Ok(value) => {
+            if let Some(object) = value.as_object() {
+                for key in [
+                    "id",
+                    "phase",
+                    "search_path",
+                    "next",
+                    "rows",
+                    "kind",
+                    "schema",
+                    "table",
+                    "rollback_until",
+                    "details",
+                    "install",
+                    "batch",
+                    "indexes",
+                    "validate",
+                    "expose",
+                    "complete",
+                    "rollback",
+                    "cleanup",
+                ] {
+                    if let Some(value) = object.get(key).filter(|v| !v.is_null()) {
+                        println!("{key}:");
+                        match value {
+                            serde_json::Value::Array(items) => {
+                                for item in items {
+                                    println!(
+                                        "  {}",
+                                        item.as_str()
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| item.to_string())
+                                    );
+                                }
+                            }
+                            _ => println!(
+                                "  {}",
+                                value
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| value.to_string())
+                            ),
+                        }
+                    }
+                }
+            } else {
+                println!("{value}");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if json {
+                print_json(&serde_json::json!({"success": false, "error": format!("{error:#}")}))?;
+            }
+            Err(error)
+        }
+    }
 }
 
 fn parse_db_source(source: &str) -> Result<String> {
@@ -638,11 +818,49 @@ pub async fn run() -> Result<()> {
             filter,
             json,
             zero_downtime,
+            online_options,
             grants,
             allow_destructive,
             allow_drop_add_pair,
             validate,
         } => {
+            if zero_downtime {
+                if reverse
+                    || allow_destructive
+                    || allow_drop_add_pair
+                    || validate.is_some()
+                    || !filter.include.is_empty()
+                    || !filter.exclude.is_empty()
+                    || !filter.include_types.is_empty()
+                    || !filter.exclude_types.is_empty()
+                    || filter.include_extension_objects
+                    || filter.exclude_unmanaged_partitions
+                    || grants.manage_ownership
+                    || grants.no_manage_grants
+                    || !grants.exclude_grants_for_role.is_empty()
+                {
+                    return online_result(Err(anyhow!("--zero-downtime cannot be combined with reverse, filtering, grant, destructive, or validation options")), json);
+                }
+                let result = async {
+                    let db_url = parse_db_source(&database)?;
+                    let connection = PgConnection::new(&db_url)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                    online::preview(
+                        &connection,
+                        &schema,
+                        &target_schemas,
+                        rename,
+                        online_options.into_options(),
+                    )
+                    .await
+                }
+                .await;
+                return online_result(result, json);
+            }
+            if online_options.supplied() {
+                return online_result(Err(anyhow!("online options require --zero-downtime")), json);
+            }
             let include_extension_objects = filter.include_extension_objects;
             let exclude_unmanaged_partitions = filter.exclude_unmanaged_partitions;
             let filter = filter.to_filter()?;
@@ -654,6 +872,15 @@ pub async fn run() -> Result<()> {
             let connection = PgConnection::new(&db_url)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
+
+            let active_migration = online::active(&connection)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            if !json {
+                if let Some(active) = &active_migration {
+                    println!("Active online migration: {active}");
+                }
+            }
 
             let migration_plan = compute_migration_plan(
                 &schema,
@@ -699,85 +926,7 @@ pub async fn run() -> Result<()> {
                 None
             };
 
-            if zero_downtime {
-                let phased_plan = expand_operations(ops);
-
-                let expand_sql: Vec<String> = phased_plan
-                    .expand_ops
-                    .iter()
-                    .flat_map(|phased_op| generate_sql(std::slice::from_ref(&phased_op.op)))
-                    .collect();
-
-                let backfill_sql: Vec<String> = phased_plan
-                    .backfill_ops
-                    .iter()
-                    .flat_map(|phased_op| generate_sql(std::slice::from_ref(&phased_op.op)))
-                    .collect();
-
-                let contract_sql: Vec<String> = phased_plan
-                    .contract_ops
-                    .iter()
-                    .flat_map(|phased_op| generate_sql(std::slice::from_ref(&phased_op.op)))
-                    .collect();
-
-                if json {
-                    let output = PhasedPlanOutput {
-                        expand: PhaseOutput {
-                            statements: expand_sql,
-                        },
-                        backfill: PhaseOutput {
-                            statements: backfill_sql,
-                        },
-                        contract: PhaseOutput {
-                            statements: contract_sql,
-                        },
-                    };
-                    print_json(&output)?;
-                } else {
-                    let total = phased_plan.expand_ops.len()
-                        + phased_plan.backfill_ops.len()
-                        + phased_plan.contract_ops.len();
-
-                    if total == 0 {
-                        println!("No changes required.");
-                    } else {
-                        println!("-- ================================");
-                        println!("-- PHASE 1: EXPAND (safe, online)");
-                        println!("-- ================================");
-                        if phased_plan.expand_ops.is_empty() {
-                            println!("-- (no operations)");
-                        } else {
-                            for statement in &expand_sql {
-                                println!("{statement}");
-                            }
-                        }
-                        println!();
-
-                        println!("-- ================================");
-                        println!("-- PHASE 2: BACKFILL (manual/app)");
-                        println!("-- ================================");
-                        if phased_plan.backfill_ops.is_empty() {
-                            println!("-- (no operations)");
-                        } else {
-                            for statement in &backfill_sql {
-                                println!("{statement}");
-                            }
-                        }
-                        println!();
-
-                        println!("-- ================================");
-                        println!("-- PHASE 3: CONTRACT (requires verification)");
-                        println!("-- ================================");
-                        if phased_plan.contract_ops.is_empty() {
-                            println!("-- (no operations)");
-                        } else {
-                            for statement in &contract_sql {
-                                println!("{statement}");
-                            }
-                        }
-                    }
-                }
-            } else {
+            {
                 let lock_warnings = detect_lock_hazards(&ops);
                 let identifier_warnings = lint_schema(&filtered_target);
                 let sql = generate_sql(&ops);
@@ -790,6 +939,7 @@ pub async fn run() -> Result<()> {
                         &identifier_warnings,
                         validation_info.as_ref(),
                     );
+                    output.active_migration = active_migration;
                     output.migration_warnings = migration_plan
                         .rename_warnings
                         .into_iter()
@@ -858,6 +1008,23 @@ pub async fn run() -> Result<()> {
             let connection = PgConnection::new(&db_url)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
+
+            let mut apply_transaction = if dry_run {
+                None
+            } else {
+                Some(
+                    online::begin_apply(&connection)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))
+                        .inspect_err(|e| {
+                            if json {
+                                let _ = print_json(
+                                    &serde_json::json!({"success": false, "error": e.to_string()}),
+                                );
+                            }
+                        })?,
+                )
+            };
 
             let plan_options = PlanOptions {
                 manage_ownership,
@@ -977,11 +1144,9 @@ pub async fn run() -> Result<()> {
             } else {
                 let total = sql.len();
                 let apply_result: Result<()> = async {
-                    let mut transaction = connection
-                        .pool()
-                        .begin()
-                        .await
-                        .map_err(|e| anyhow!("Failed to begin transaction: {e}"))?;
+                    let mut transaction = apply_transaction
+                        .take()
+                        .expect("apply transaction acquired before planning");
 
                     for (i, statement) in sql.iter().enumerate() {
                         let display_num = i + 1;
@@ -1034,6 +1199,8 @@ pub async fn run() -> Result<()> {
                     return Err(error);
                 }
             }
+
+            drop(apply_transaction);
 
             if verify_after_apply {
                 let verify_result = pgmold::apply::verify_after_apply(
@@ -1190,6 +1357,15 @@ pub async fn run() -> Result<()> {
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
 
+            let active_migration = online::active(&connection)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            if !json {
+                if let Some(active) = &active_migration {
+                    println!("Active online migration: {active}");
+                }
+            }
+
             let report = detect_drift(&schema, &connection, &target_schemas)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
@@ -1197,6 +1373,7 @@ pub async fn run() -> Result<()> {
             if json {
                 let output = DriftOutput {
                     has_drift: report.has_drift,
+                    active_migration,
                     expected_fingerprint: report.expected_fingerprint,
                     actual_fingerprint: report.actual_fingerprint,
                     differences: report
@@ -1455,6 +1632,73 @@ pub async fn run() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Online { command } => match command {
+            OnlineCommand::Start {
+                schema,
+                database,
+                target_schemas,
+                rename,
+                options,
+                json,
+            } => {
+                let result = async {
+                    let url = parse_db_source(&database)?;
+                    let connection = PgConnection::new(&url).await.map_err(|e| anyhow!("{e}"))?;
+                    online::start(
+                        &connection,
+                        &schema,
+                        &target_schemas,
+                        rename,
+                        options.into_options(),
+                    )
+                    .await
+                }
+                .await;
+                online_result(result, json)
+            }
+            OnlineCommand::Status { database, json } => {
+                let result = async {
+                    let url = parse_db_source(&database)?;
+                    let connection = PgConnection::new(&url).await.map_err(|e| anyhow!("{e}"))?;
+                    online::status(&connection).await
+                }
+                .await;
+                online_result(result, json)
+            }
+            command => {
+                let (database, id, action, drained, json) = match command {
+                    OnlineCommand::Resume { database, id, json } => {
+                        (database, id, "resume", false, json)
+                    }
+                    OnlineCommand::Complete {
+                        database,
+                        id,
+                        drained,
+                        json,
+                    } => (database, id, "complete", drained, json),
+                    OnlineCommand::Rollback {
+                        database,
+                        id,
+                        drained,
+                        json,
+                    } => (database, id, "rollback", drained, json),
+                    OnlineCommand::Cleanup {
+                        database,
+                        id,
+                        drained,
+                        json,
+                    } => (database, id, "cleanup", drained, json),
+                    _ => unreachable!(),
+                };
+                let result = async {
+                    let url = parse_db_source(&database)?;
+                    let connection = PgConnection::new(&url).await.map_err(|e| anyhow!("{e}"))?;
+                    online::action(&connection, &id, action, drained).await
+                }
+                .await;
+                online_result(result, json)
+            }
+        },
         Commands::Describe {
             command: specific_command,
         } => {
@@ -1462,6 +1706,13 @@ pub async fn run() -> Result<()> {
                 ObjectType::all().iter().map(|t| t.to_string()).collect();
 
             let commands = vec![
+                CommandDescription {
+                    name: "online".into(),
+                    description: "Start, inspect, resume, complete, roll back, or clean up an online migration".into(),
+                    supports_json: true,
+                    requires_database: true,
+                    supports_filters: false,
+                },
                 CommandDescription {
                     name: "plan".into(),
                     description:
@@ -1772,6 +2023,65 @@ mod tests {
             assert!(!json);
         } else {
             panic!("Expected Plan command");
+        }
+    }
+
+    #[test]
+    fn online_preview_accepts_rename_and_role() {
+        let args = Cli::try_parse_from([
+            "pgmold",
+            "plan",
+            "-s",
+            "sql:schema.sql",
+            "-d",
+            "postgres://localhost/db",
+            "--zero-downtime",
+            "--rename",
+            "public.orders.old:new",
+            "--role",
+            "app",
+        ])
+        .unwrap();
+        match args.command {
+            Commands::Plan {
+                zero_downtime,
+                rename,
+                online_options,
+                ..
+            } => {
+                assert!(zero_downtime);
+                assert_eq!(rename.len(), 1);
+                assert_eq!(online_options.role, ["app"]);
+            }
+            _ => panic!("expected plan"),
+        }
+    }
+
+    #[test]
+    fn online_actions_parse_confirmation() {
+        let args = Cli::try_parse_from([
+            "pgmold",
+            "online",
+            "complete",
+            "-d",
+            "postgres://localhost/db",
+            "--id",
+            "migration-id",
+            "--drained",
+            "--json",
+        ])
+        .unwrap();
+        match args.command {
+            Commands::Online {
+                command:
+                    OnlineCommand::Complete {
+                        id, drained, json, ..
+                    },
+            } => {
+                assert_eq!(id, "migration-id");
+                assert!(drained && json);
+            }
+            _ => panic!("expected online complete"),
         }
     }
 
