@@ -3,7 +3,7 @@ import math
 import random
 from collections import Counter
 from contextlib import asynccontextmanager
-from time import perf_counter
+from time import perf_counter, time_ns
 
 import asyncpg
 
@@ -43,6 +43,8 @@ class Samples:
     def __init__(self):
         self.latency = Counter()
         self.seconds = 0
+        self.start_ns = time_ns()
+        self.end_ns = None
         self.operations = 0
         self.writes = 0
 
@@ -119,6 +121,7 @@ class Traffic:
             yield
         finally:
             samples.seconds = perf_counter() - start
+            samples.end_ns = time_ns()
             self.samples = None
 
     def report(self):
@@ -126,7 +129,7 @@ class Traffic:
             label: {
                 "seconds": round(s.seconds, 3), "operations": s.operations,
                 "writes": s.writes, "tps": round(s.operations / s.seconds, 2),
-                "p99_ms": s.p99_ms(),
+                "p99_ms": s.p99_ms(), "start_ns": s.start_ns, "end_ns": s.end_ns,
             }
             for label, s in self.windows
         }

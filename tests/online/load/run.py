@@ -377,9 +377,14 @@ async def scenario(dsn, db, cli, case, traffic, delay, command, report, limits):
     return db
 
 
-async def workload(args, directory, report, save):
+def local_database_url():
     dsn = os.environ["PGMOLD_DATABASE_URL"]
     require(urlsplit(dsn).hostname in {"127.0.0.1", "localhost", "::1"}, "workload only accepts a local disposable database")
+    return dsn
+
+
+async def workload(args, directory, report, save):
+    dsn = local_database_url()
     rows, clients, delay = TIERS[args.tier]
     cli = Command(args.pgmold, directory)
     db = await connect_admin(dsn)
