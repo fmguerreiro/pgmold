@@ -1,6 +1,8 @@
 name: Online workload
 
 on:
+  push:
+    branches: [bench/sagri-idle-verify]
   pull_request:
   schedule:
     - cron: '0 3 * * *'
@@ -16,16 +18,17 @@ permissions:
 
 jobs:
   workload:
-    name: PostgreSQL ${{ matrix.postgres }} online workload
+    name: PostgreSQL ${{ matrix.postgres }} ${{ matrix.tier }} workload
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         postgres: ['15', '17']
+        tier: [smoke, medium]
     env:
       RUST_TOOLCHAIN: '1.98.0'
-      TIER: ${{ github.event_name == 'pull_request' && 'smoke' || github.event_name == 'schedule' && 'medium' || 'large' }}
+      TIER: ${{ matrix.tier }}
       CONTAINER_NAME: pgmold-online-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.postgres }}
       POSTGRES_PASSWORD: online-workload-only
     steps:
@@ -75,19 +78,33 @@ jobs:
           done
           echo "PostgreSQL did not become ready after $attempt attempts" >&2
           exit 1
-      - name: Run workload
+      - name: Check host and run workload
         run: |
           mkdir -p online-workload-reports
-          python3 tests/online/load/run.py --tier "$TIER" \
+          report=online-workload-reports
+          { uname -a; lscpu; free -h; df -h "$RUNNER_TEMP"; vmstat -w 2 6; } | tee "$report/host.txt"
+          tail -5 "$report/host.txt" | awk '$15 < 90 || $17 > 2 {bad++} END {exit !(NR == 5 && bad < 2)}'
+          vmstat -w -t 2 > "$report/host-samples.txt" &
+          sampler=$!
+          trap 'kill "$sampler"' EXIT
+          result=0
+          python3 -B tests/online/load/run.py --tier "$TIER" \
             --pgmold ./target/release/pgmold \
-            --output online-workload-reports/report.json \
-            --restart-command "docker restart $CONTAINER_NAME"
+            --output "$report/report.json" \
+            --restart-command "docker restart $CONTAINER_NAME" || result=$?
+          docker exec "$CONTAINER_NAME" dropdb -U postgres pgmold_workload
+          docker exec "$CONTAINER_NAME" createdb -U postgres -T template0 pgmold_workload
+          docker exec "$CONTAINER_NAME" psql -U postgres -Xv ON_ERROR_STOP=1 -d postgres \
+            -c "COMMENT ON DATABASE pgmold_workload IS 'pgmold disposable online workload'"
+          PYTHONPATH=tests/online/load python3 -B tests/online/load/idle_control.py \
+            "$TIER" ./target/release/pgmold "$report/control.json"
+          exit "$result"
       - name: Upload workload reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: online-workload-${{ env.TIER }}-pg${{ matrix.postgres }}
-          path: online-workload-reports/*.json
+          path: online-workload-reports/
           if-no-files-found: warn
       - name: Remove disposable cluster
         if: always()
