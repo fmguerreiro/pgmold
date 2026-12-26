@@ -1075,7 +1075,7 @@ mod tests {
 
         let dump = generate_dump(&schema, None);
         assert!(
-            dump.contains(r#"GRANT USAGE ON SCHEMA "auth" TO app_user;"#),
+            dump.contains(r#"GRANT USAGE ON SCHEMA "auth" TO "app_user";"#),
             "Expected unqualified schema name. Dump:\n{dump}"
         );
         assert!(

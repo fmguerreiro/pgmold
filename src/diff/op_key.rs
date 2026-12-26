@@ -212,6 +212,7 @@ pub(crate) enum OpKey {
         // non-overloadable kinds (Table, View, Sequence, Schema, Type, Domain).
         args: Option<String>,
         grantee: String,
+        with_grant_option: bool,
     },
     RevokePrivileges {
         object_kind: GrantObjectKind,
@@ -219,12 +220,15 @@ pub(crate) enum OpKey {
         name: String,
         args: Option<String>,
         grantee: String,
+        revoke_grant_option: bool,
     },
     AlterDefaultPrivileges {
         target_role: String,
         schema: Option<String>,
         object_type: String,
         grantee: String,
+        revoke: bool,
+        with_grant_option: bool,
     },
     CreateVersionSchema {
         base_schema: String,
@@ -496,6 +500,7 @@ impl OpKey {
                 name,
                 args,
                 grantee,
+                with_grant_option,
                 ..
             } => OpKey::GrantPrivileges {
                 object_kind: *object_kind,
@@ -503,6 +508,7 @@ impl OpKey {
                 name: name.clone(),
                 args: args.clone(),
                 grantee: grantee.clone(),
+                with_grant_option: *with_grant_option,
             },
             MigrationOp::RevokePrivileges {
                 object_kind,
@@ -510,6 +516,7 @@ impl OpKey {
                 name,
                 args,
                 grantee,
+                revoke_grant_option,
                 ..
             } => OpKey::RevokePrivileges {
                 object_kind: *object_kind,
@@ -517,18 +524,23 @@ impl OpKey {
                 name: name.clone(),
                 args: args.clone(),
                 grantee: grantee.clone(),
+                revoke_grant_option: *revoke_grant_option,
             },
             MigrationOp::AlterDefaultPrivileges {
                 target_role,
                 schema,
                 object_type,
                 grantee,
+                revoke,
+                with_grant_option,
                 ..
             } => OpKey::AlterDefaultPrivileges {
                 target_role: target_role.clone(),
                 schema: schema.clone(),
                 object_type: object_type.as_sql_str().to_string(),
                 grantee: grantee.clone(),
+                revoke: *revoke,
+                with_grant_option: *with_grant_option,
             },
             MigrationOp::CreateVersionSchema {
                 base_schema,

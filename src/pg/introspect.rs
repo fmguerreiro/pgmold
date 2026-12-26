@@ -1753,9 +1753,11 @@ async fn introspect_all_policies(
             c.relname AS table_name,
             pol.polname as name,
             pol.polcmd as command,
-            COALESCE(
-                ARRAY(SELECT rolname FROM pg_roles WHERE oid = ANY(pol.polroles)),
-                ARRAY[]::text[]
+            ARRAY(
+                SELECT CASE WHEN role_oid = 0 THEN 'public' ELSE r.rolname::text END
+                FROM unnest(pol.polroles) AS role_oid
+                LEFT JOIN pg_roles r ON r.oid = role_oid
+                ORDER BY role_oid
             ) as roles,
             pg_get_expr(pol.polqual, pol.polrelid) as using_expr,
             pg_get_expr(pol.polwithcheck, pol.polrelid) as check_expr,
@@ -1779,7 +1781,11 @@ async fn introspect_all_policies(
         let table_name: String = row.get("table_name");
         let name: String = row.get("name");
         let command: i8 = row.get::<i8, _>("command");
-        let roles: Vec<String> = row.get("roles");
+        let roles: Vec<String> = row
+            .get::<Vec<String>, _>("roles")
+            .iter()
+            .map(|role| crate::util::encode_role_name(role))
+            .collect();
         let using_expr: Option<String> = row.get("using_expr");
         let check_expr: Option<String> = row.get("check_expr");
         let comment: Option<String> = row.get("comment");
@@ -2932,6 +2938,11 @@ where
     for row in rows {
         let key = extract_key(&row);
         let grantee: String = row.get("grantee");
+        let grantee = if grantee == "public" {
+            "PUBLIC".to_string()
+        } else {
+            crate::util::encode_role_name(&grantee)
+        };
         let privilege_type: String = row.get("privilege_type");
         let is_grantable: bool = row.get("is_grantable");
 
@@ -2971,7 +2982,7 @@ async fn introspect_table_view_grants(
             n.nspname AS schema_name,
             c.relname AS object_name,
             CASE
-                WHEN acl.grantee = 0 THEN 'PUBLIC'
+                WHEN acl.grantee = 0 THEN 'public'
                 ELSE pg_get_userbyid(acl.grantee)
             END AS grantee,
             acl.privilege_type AS privilege_type,
@@ -2979,7 +2990,7 @@ async fn introspect_table_view_grants(
         FROM pg_class c
         JOIN pg_namespace n ON c.relnamespace = n.oid
         CROSS JOIN LATERAL aclexplode(c.relacl) acl
-        WHERE c.relkind IN ('r', 'v', 'm')
+        WHERE c.relkind IN ('r', 'p', 'v', 'm')
           AND n.nspname = ANY($1::text[])
           AND c.relacl IS NOT NULL
           AND acl.grantee != c.relowner
@@ -3006,7 +3017,7 @@ async fn introspect_sequence_grants(
             n.nspname AS schema_name,
             c.relname AS object_name,
             CASE
-                WHEN acl.grantee = 0 THEN 'PUBLIC'
+                WHEN acl.grantee = 0 THEN 'public'
                 ELSE pg_get_userbyid(acl.grantee)
             END AS grantee,
             acl.privilege_type AS privilege_type,
@@ -3042,7 +3053,7 @@ async fn introspect_function_grants(
             p.proname AS function_name,
             pg_get_function_identity_arguments(p.oid) AS args,
             CASE
-                WHEN acl.grantee = 0 THEN 'PUBLIC'
+                WHEN acl.grantee = 0 THEN 'public'
                 ELSE pg_get_userbyid(acl.grantee)
             END AS grantee,
             acl.privilege_type AS privilege_type,
@@ -3082,7 +3093,7 @@ async fn introspect_schema_grants(
         SELECT
             n.nspname AS schema_name,
             CASE
-                WHEN acl.grantee = 0 THEN 'PUBLIC'
+                WHEN acl.grantee = 0 THEN 'public'
                 ELSE pg_get_userbyid(acl.grantee)
             END AS grantee,
             acl.privilege_type AS privilege_type,
@@ -3111,7 +3122,7 @@ async fn introspect_type_grants(
             n.nspname AS schema_name,
             t.typname AS type_name,
             CASE
-                WHEN acl.grantee = 0 THEN 'PUBLIC'
+                WHEN acl.grantee = 0 THEN 'public'
                 ELSE pg_get_userbyid(acl.grantee)
             END AS grantee,
             acl.privilege_type AS privilege_type,
@@ -3147,7 +3158,7 @@ async fn introspect_default_privileges(
             END AS schema_name,
             d.defaclobjtype AS object_type,
             CASE
-                WHEN acl.grantee = 0 THEN 'PUBLIC'
+                WHEN acl.grantee = 0 THEN 'public'
                 ELSE pg_get_userbyid(acl.grantee)
             END AS grantee,
             acl.privilege_type AS privilege_type,
@@ -3180,9 +3191,15 @@ async fn introspect_default_privileges(
 
     for row in rows {
         let target_role: String = row.get("target_role");
+        let target_role = crate::util::encode_role_name(&target_role);
         let schema_name: Option<String> = row.get("schema_name");
         let object_type_char: i8 = row.get("object_type");
         let grantee: String = row.get("grantee");
+        let grantee = if grantee == "public" {
+            "PUBLIC".to_string()
+        } else {
+            crate::util::encode_role_name(&grantee)
+        };
         let privilege_type: String = row.get("privilege_type");
         let with_grant_option: bool = row.get("with_grant_option");
 

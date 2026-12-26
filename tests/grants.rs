@@ -113,6 +113,228 @@ async fn introspects_schema_grants() {
 }
 
 #[tokio::test]
+async fn partitioned_table_grants_converge() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+
+    sqlx::query("CREATE ROLE test_user")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE products (id integer NOT NULL) PARTITION BY RANGE (id)")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    sqlx::query("GRANT SELECT ON TABLE products TO test_user")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+
+    let target = parse_sql_string(
+        "CREATE TABLE products (id integer NOT NULL) PARTITION BY RANGE (id);
+         GRANT SELECT, INSERT ON TABLE products TO test_user;",
+    )
+    .unwrap();
+    let current = introspect_schema(&connection, &["public".to_string()], false)
+        .await
+        .unwrap();
+    let ops = pgmold::diff::compute_diff_with_flags(
+        &current,
+        &target,
+        false,
+        true,
+        &std::collections::HashSet::new(),
+    );
+    let sql = generate_sql(&plan_migration(ops));
+    let grants: Vec<_> = sql
+        .iter()
+        .filter(|stmt| stmt.starts_with("GRANT "))
+        .collect();
+    assert_eq!(grants.len(), 1, "Expected only the missing grant: {sql:?}");
+    assert!(grants[0].contains("INSERT"), "Missing INSERT: {sql:?}");
+    assert!(
+        !grants[0].contains("SELECT"),
+        "SELECT already exists: {sql:?}"
+    );
+
+    for stmt in &sql {
+        sqlx::query(stmt).execute(connection.pool()).await.unwrap();
+    }
+
+    let (can_select, can_insert): (bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege('test_user', 'products', 'SELECT'),
+                has_table_privilege('test_user', 'products', 'INSERT')",
+    )
+    .fetch_one(connection.pool())
+    .await
+    .unwrap();
+    assert!(can_select && can_insert);
+
+    let current = introspect_schema(&connection, &["public".to_string()], false)
+        .await
+        .unwrap();
+    let ops = pgmold::diff::compute_diff_with_flags(
+        &current,
+        &target,
+        false,
+        true,
+        &std::collections::HashSet::new(),
+    );
+    let sql = generate_sql(&plan_migration(ops));
+    assert!(
+        !sql.iter()
+            .any(|stmt| stmt.starts_with("GRANT ") || stmt.starts_with("REVOKE ")),
+        "Existing privileges should not be changed: {sql:?}"
+    );
+}
+
+#[tokio::test]
+async fn mixed_grant_options_preserve_access_and_converge() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    for stmt in [
+        "CREATE ROLE grant_reader",
+        "CREATE TABLE grant_items (id integer)",
+        "GRANT SELECT, INSERT ON grant_items TO grant_reader WITH GRANT OPTION",
+    ] {
+        sqlx::query(stmt).execute(connection.pool()).await.unwrap();
+    }
+
+    let cases = [
+        (
+            "GRANT SELECT, INSERT ON grant_items TO grant_reader WITH GRANT OPTION;",
+            (true, true, true, true, false, false),
+            0,
+        ),
+        (
+            "GRANT SELECT, INSERT ON grant_items TO grant_reader WITH GRANT OPTION;
+             REVOKE GRANT OPTION FOR SELECT ON grant_items FROM grant_reader;",
+            (true, false, true, true, false, false),
+            1,
+        ),
+        (
+            "GRANT SELECT, UPDATE ON grant_items TO grant_reader WITH GRANT OPTION;",
+            (true, true, false, false, true, true),
+            2,
+        ),
+        (
+            "GRANT SELECT ON grant_items TO grant_reader;
+             GRANT SELECT ON grant_items TO grant_reader WITH GRANT OPTION;",
+            (true, true, false, false, false, false),
+            1,
+        ),
+        (
+            "GRANT INSERT ON grant_items TO grant_reader;
+             GRANT UPDATE ON grant_items TO grant_reader WITH GRANT OPTION;",
+            (false, false, true, false, true, true),
+            3,
+        ),
+        ("", (false, false, false, false, false, false), 1),
+    ];
+
+    for (grants, expected, expected_ops) in cases {
+        let target =
+            parse_sql_string(&format!("CREATE TABLE grant_items (id integer); {grants}")).unwrap();
+        let current = introspect_schema(&connection, &["public".to_string()], false)
+            .await
+            .unwrap();
+        let ops = pgmold::diff::compute_diff_with_flags(
+            &current,
+            &target,
+            false,
+            true,
+            &std::collections::HashSet::new(),
+        );
+        let sql = generate_sql(&plan_migration(ops));
+        let grant_sql: Vec<_> = sql
+            .iter()
+            .filter(|stmt| stmt.starts_with("GRANT ") || stmt.starts_with("REVOKE "))
+            .collect();
+        assert_eq!(grant_sql.len(), expected_ops, "{sql:?}");
+        for stmt in &sql {
+            sqlx::query(stmt)
+                .execute(connection.pool())
+                .await
+                .unwrap_or_else(|error| panic!("Failed to execute {stmt}: {error}"));
+        }
+        let actual: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT has_table_privilege('grant_reader', 'grant_items', 'SELECT'),
+                    has_table_privilege('grant_reader', 'grant_items', 'SELECT WITH GRANT OPTION'),
+                    has_table_privilege('grant_reader', 'grant_items', 'INSERT'),
+                    has_table_privilege('grant_reader', 'grant_items', 'INSERT WITH GRANT OPTION'),
+                    has_table_privilege('grant_reader', 'grant_items', 'UPDATE'),
+                    has_table_privilege('grant_reader', 'grant_items', 'UPDATE WITH GRANT OPTION')",
+        )
+        .fetch_one(connection.pool())
+        .await
+        .unwrap();
+        assert_eq!(actual, expected, "{sql:?}");
+
+        let after = introspect_schema(&connection, &["public".to_string()], false)
+            .await
+            .unwrap();
+        let remaining = pgmold::diff::compute_diff_with_flags(
+            &after,
+            &target,
+            false,
+            true,
+            &std::collections::HashSet::new(),
+        );
+        assert!(
+            !remaining.iter().any(|op| matches!(
+                op,
+                MigrationOp::GrantPrivileges { .. } | MigrationOp::RevokePrivileges { .. }
+            )),
+            "{remaining:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn generated_grants_distinguish_current_role_from_a_named_role() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    let mut tx = connection.pool().begin().await.unwrap();
+    sqlx::raw_sql(
+        r#"CREATE ROLE grant_owner;
+           CREATE ROLE "CURRENT_ROLE";
+           CREATE TABLE public.role_grants (id integer);
+           ALTER TABLE public.role_grants OWNER TO grant_owner;
+           SET LOCAL ROLE grant_owner;
+           REVOKE SELECT ON public.role_grants FROM CURRENT_USER;"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let desired = parse_sql_string(
+        r#"CREATE TABLE public.role_grants (id integer);
+           GRANT SELECT ON public.role_grants TO CURRENT_USER;
+           GRANT INSERT ON public.role_grants TO "CURRENT_ROLE";"#,
+    )
+    .unwrap();
+    let ops = pgmold::diff::compute_diff_with_flags(
+        &pgmold::model::Schema::new(),
+        &desired,
+        false,
+        true,
+        &std::collections::HashSet::new(),
+    );
+    let sql = generate_sql(&plan_migration(ops));
+    for stmt in sql.iter().filter(|stmt| stmt.starts_with("GRANT ")) {
+        sqlx::query(stmt).execute(&mut *tx).await.unwrap();
+    }
+    let privileges: (bool, bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege(current_user, 'public.role_grants', 'SELECT'),
+                has_table_privilege('CURRENT_ROLE', 'public.role_grants', 'SELECT'),
+                has_table_privilege('CURRENT_ROLE', 'public.role_grants', 'INSERT')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(privileges, (true, false, true));
+}
+
+#[tokio::test]
 async fn grants_management_end_to_end() {
     let (_container, url) = setup_postgres().await;
     let connection = PgConnection::new(&url).await.unwrap();

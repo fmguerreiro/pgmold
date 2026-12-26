@@ -9,6 +9,171 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::tables::detect_serial_type;
 
 #[test]
+fn policy_roles_follow_postgres_identifier_case() {
+    let schema = parse_sql_string_with_strict(
+        r#"CREATE TABLE items (id integer);
+           CREATE POLICY p ON items TO MixedCase, "MixedCase", "a""b",
+               CURRENT_ROLE, CURRENT_USER, SESSION_USER USING (true);"#,
+        true,
+    )
+    .unwrap();
+    let policy = &schema.tables["public.items"].policies[0];
+    assert_eq!(
+        policy.roles,
+        [
+            "mixedcase",
+            "MixedCase",
+            "a\"b",
+            "current_role",
+            "current_user",
+            "session_user",
+        ]
+    );
+}
+
+#[test]
+fn public_and_named_public_are_distinct_in_policies_and_default_privileges() {
+    let schema = parse_sql_string_with_strict(
+        r#"CREATE TABLE items (id integer);
+           CREATE POLICY p ON items TO "PUBLIC" USING (true);
+           ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;
+           ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO "PUBLIC";"#,
+        true,
+    )
+    .unwrap();
+    let roles = &schema.tables["public.items"].policies[0].roles;
+    assert_eq!(roles.as_slice(), ["\0PUBLIC".to_string()]);
+    let grantees: BTreeSet<_> = schema
+        .default_privileges
+        .iter()
+        .map(|grant| grant.grantee.as_str())
+        .collect();
+    assert_eq!(grantees, BTreeSet::from(["PUBLIC", "\0PUBLIC"]));
+}
+
+#[test]
+fn policy_public_pseudo_role_discards_other_roles() {
+    let schema = parse_sql_string(
+        r#"CREATE TABLE items (id integer);
+           CREATE POLICY p ON items TO reader, PUBLIC, "PUBLIC" USING (true);"#,
+    )
+    .unwrap();
+    assert_eq!(schema.tables["public.items"].policies[0].roles, ["public"]);
+}
+
+#[test]
+fn policy_without_roles_defaults_to_public() {
+    let schema = parse_sql_string_with_strict(
+        "CREATE TABLE items (id integer); CREATE POLICY p ON items USING (true);",
+        true,
+    )
+    .unwrap();
+    assert_eq!(schema.tables["public.items"].policies[0].roles, ["public"]);
+}
+
+#[test]
+fn quoted_names_and_default_privileges_survive_placeholder_restoration() {
+    let schema = parse_sql_string(
+        r#"CREATE TABLE public."items" (id integer);
+           CREATE TABLE public."_PQ0_" (id integer);
+           CREATE TABLE public.__pgmold_adp_0__ (id integer);
+           ALTER DEFAULT PRIVILEGES FOR ROLE "DataOwner" GRANT SELECT ON TABLES TO "DataReader";"#,
+    )
+    .unwrap();
+
+    assert!(schema.tables.contains_key("public.items"));
+    assert!(schema.tables.contains_key("public._PQ0_"));
+    assert!(schema.tables.contains_key("public.__pgmold_adp_0__"));
+    let [grant] = schema.default_privileges.as_slice() else {
+        panic!("expected one default grant");
+    };
+    assert_eq!(
+        (&*grant.target_role, &*grant.grantee),
+        ("DataOwner", "DataReader")
+    );
+}
+
+#[test]
+fn explicit_current_role_revokes_implicit_default_grant() {
+    let schema = parse_sql_string(
+        "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO reader;
+         ALTER DEFAULT PRIVILEGES FOR ROLE \"CURRENT_ROLE\" GRANT SELECT ON TABLES TO reader;
+         ALTER DEFAULT PRIVILEGES FOR ROLE CURRENT_ROLE REVOKE SELECT ON TABLES FROM reader;",
+    )
+    .unwrap();
+    let expected = parse_sql_string(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE \"CURRENT_ROLE\" GRANT SELECT ON TABLES TO reader;",
+    )
+    .unwrap();
+    assert_eq!(schema.default_privileges, expected.default_privileges);
+}
+
+#[test]
+fn rejects_nul_in_role_name() {
+    let error =
+        parse_sql_string("CREATE TABLE items (id integer); GRANT SELECT ON items TO \"\0PUBLIC\";")
+            .unwrap_err();
+    assert!(error.to_string().contains("SQL input contains a NUL byte"));
+}
+
+#[test]
+fn grants_preserve_options_adjacent_to_a_quoted_recipient() {
+    let schema = parse_sql_string_with_strict(
+        r#"CREATE TABLE items (id integer);
+           GRANT SELECT ON items TO "reader"WITH GRANT OPTION;
+           GRANT UPDATE ON ALL TABLES IN SCHEMA public TO "reader"WITH GRANT OPTION;
+           REVOKE GRANT OPTION FOR UPDATE ON ALL TABLES IN SCHEMA public FROM "reader"RESTRICT;"#,
+        true,
+    )
+    .unwrap();
+    let rights: BTreeSet<_> = schema.tables["public.items"]
+        .grants
+        .iter()
+        .flat_map(|grant| {
+            grant
+                .privileges
+                .iter()
+                .map(move |privilege| (grant.grantee.as_str(), privilege, grant.with_grant_option))
+        })
+        .collect();
+    assert_eq!(
+        rights,
+        BTreeSet::from([
+            ("reader", &Privilege::Select, true),
+            ("reader", &Privilege::Update, false)
+        ])
+    );
+}
+
+#[test]
+fn group_keyword_does_not_change_grant_recipient() {
+    let schema = parse_sql_string(
+        r#"CREATE TABLE items (id integer);
+           GRANT SELECT, UPDATE ON items TO reader, GROUP writers, GROUP "Mixed Group";
+           REVOKE UPDATE ON ALL TABLES IN SCHEMA public FROM GROUP writers;"#,
+    )
+    .unwrap();
+
+    let grants = &schema.tables["public.items"].grants;
+    let privileges = |role| {
+        &grants
+            .iter()
+            .find(|grant| grant.grantee == role)
+            .unwrap()
+            .privileges
+    };
+    assert_eq!(
+        *privileges("reader"),
+        BTreeSet::from([Privilege::Select, Privilege::Update])
+    );
+    assert_eq!(*privileges("writers"), BTreeSet::from([Privilege::Select]));
+    assert_eq!(
+        *privileges("Mixed Group"),
+        BTreeSet::from([Privilege::Select, Privilege::Update])
+    );
+}
+
+#[test]
 fn parse_extension() {
     let sql = r#"
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -2551,6 +2716,249 @@ fn parses_grant_on_table() {
 }
 
 #[test]
+fn authorization_respects_statement_order_and_granted_by() {
+    let schema = parse_sql_string(
+        r#"
+        CREATE TABLE users (id integer);
+        REVOKE SELECT ON users FROM reader;
+        GRANT SELECT ON users TO reader GRANTED BY owner;
+        "#,
+    )
+    .unwrap();
+    let grants = &schema.tables["public.users"].grants;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grantee, "reader");
+    assert!(grants[0].privileges.contains(&Privilege::Select));
+}
+
+#[test]
+fn authorization_ignores_comments_and_function_bodies() {
+    let schema = parse_sql_string(
+        r#"
+        CREATE TABLE users (id integer);
+        /*
+        GRANT SELECT ON users TO comment_reader;
+        */
+        CREATE FUNCTION f() RETURNS void AS $body$
+        BEGIN
+            -- GRANT SELECT ON users TO function_reader;
+            NULL;
+        END
+        $body$ LANGUAGE plpgsql;
+        SELECT E'can\'t; GRANT SELECT ON users TO string_reader;';
+        GRANT /* inline comment */ SELECT ON users TO "semi;colon", Mixed, "Mixed";
+        "#,
+    )
+    .unwrap();
+    let grants = &schema.tables["public.users"].grants;
+    assert_eq!(
+        grants
+            .iter()
+            .map(|grant| grant.grantee.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["Mixed", "mixed", "semi;colon"])
+    );
+}
+
+#[test]
+fn authorization_preserves_quoted_semicolons_and_multiline_statements() {
+    let schema = parse_sql_string(
+        r#"
+        CREATE TABLE "semi;name" (id integer);
+        GRANT
+            SELECT
+            ON "semi;name"
+            TO "role;name"
+            GRANTED BY owner;
+        "#,
+    )
+    .unwrap();
+    let grants = &schema.tables["public.semi;name"].grants;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grantee, "role;name");
+    assert!(grants[0].privileges.contains(&Privilege::Select));
+}
+
+#[test]
+fn revoke_grant_option_only_changes_named_privileges() {
+    let schema = parse_sql_string(
+        r#"
+        CREATE TABLE users (id integer);
+        GRANT SELECT, INSERT ON users TO reader WITH GRANT OPTION;
+        GRANT UPDATE ON users TO other WITH GRANT OPTION;
+        REVOKE GRANT OPTION FOR SELECT ON users FROM reader;
+        REVOKE GRANT OPTION FOR DELETE ON users FROM other;
+        "#,
+    )
+    .unwrap();
+    let grants = &schema.tables["public.users"].grants;
+    let select = grants
+        .iter()
+        .find(|g| g.grantee == "reader" && g.privileges.contains(&Privilege::Select))
+        .unwrap();
+    let insert = grants
+        .iter()
+        .find(|g| g.grantee == "reader" && g.privileges.contains(&Privilege::Insert))
+        .unwrap();
+    let other = grants.iter().find(|g| g.grantee == "other").unwrap();
+    assert!(!select.with_grant_option);
+    assert!(insert.with_grant_option);
+    assert!(other.with_grant_option);
+}
+
+#[test]
+fn parses_grant_to_multiple_grantees() {
+    let sql = r#"
+        CREATE TABLE users (id INTEGER PRIMARY KEY);
+        GRANT SELECT, INSERT ON users TO load_old, load_new, app$worker, "Mixed, Role", "quote""role" WITH GRANT OPTION;
+    "#;
+    let schema = parse_sql_string(sql).unwrap();
+    let grants = &schema.tables.get("public.users").unwrap().grants;
+    assert_eq!(grants.len(), 5);
+    for name in [
+        "load_old",
+        "load_new",
+        "app$worker",
+        "Mixed, Role",
+        "quote\"role",
+    ] {
+        let grant = grants.iter().find(|grant| grant.grantee == name).unwrap();
+        assert!(grant.privileges.contains(&Privilege::Select));
+        assert!(grant.privileges.contains(&Privilege::Insert));
+        assert!(grant.with_grant_option);
+    }
+}
+
+#[test]
+fn grant_list_followed_by_revoke_does_not_create_unauthorized_grants() {
+    let base = parse_sql_string("CREATE TABLE users (id integer);").unwrap();
+    let target = parse_sql_string(
+        r#"
+        CREATE TABLE users (id integer);
+        GRANT SELECT ON users TO reader, app$worker, "Mixed, Role", "quote""role" WITH GRANT OPTION;
+        REVOKE SELECT ON users FROM reader, app$worker, "Mixed, Role", "quote""role";
+    "#,
+    )
+    .unwrap();
+    let ops = crate::diff::compute_diff_with_flags(
+        &base,
+        &target,
+        false,
+        true,
+        &std::collections::HashSet::new(),
+    );
+    assert!(ops.is_empty(), "unexpected grants after revoke: {ops:?}");
+}
+
+#[test]
+fn grant_option_for_multiple_grantees_only_revokes_grant_option() {
+    let schema = parse_sql_string(
+        r#"
+        CREATE TABLE users (id integer);
+        GRANT SELECT ON users TO app$worker, "Mixed, Role", "quote""role" WITH GRANT OPTION;
+        REVOKE GRANT OPTION FOR SELECT ON users FROM app$worker, "Mixed, Role", "quote""role";
+    "#,
+    )
+    .unwrap();
+    let grants = &schema.tables["public.users"].grants;
+    assert_eq!(grants.len(), 3);
+    for name in ["app$worker", "Mixed, Role", "quote\"role"] {
+        let grant = grants.iter().find(|grant| grant.grantee == name).unwrap();
+        assert!(grant.privileges.contains(&Privilege::Select));
+        assert!(!grant.with_grant_option);
+    }
+}
+
+#[test]
+fn grants_all_in_schema_to_multiple_grantees() {
+    let schema = parse_sql_string(r#"
+        CREATE TABLE users (id integer);
+        GRANT SELECT ON ALL TABLES IN SCHEMA public TO app$worker, "Mixed, Role", "quote""role" WITH GRANT OPTION;
+    "#).unwrap();
+    let grants = &schema.tables["public.users"].grants;
+    assert_eq!(grants.len(), 3);
+    for name in ["app$worker", "Mixed, Role", "quote\"role"] {
+        let grant = grants.iter().find(|grant| grant.grantee == name).unwrap();
+        assert!(grant.privileges.contains(&Privilege::Select));
+        assert!(grant.with_grant_option);
+    }
+}
+
+#[test]
+fn schema_wide_revokes_follow_grants_for_each_grantee() {
+    let schema = parse_sql_string(
+        r#"
+        CREATE TABLE users (id integer);
+        CREATE VIEW active_users AS SELECT * FROM users;
+        CREATE SEQUENCE user_seq;
+        CREATE FUNCTION user_fn() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+        GRANT SELECT ON ALL TABLES IN SCHEMA public TO load_old, load_new;
+        REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM load_old, load_new;
+        GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO load_old, load_new;
+        REVOKE USAGE ON ALL SEQUENCES IN SCHEMA public FROM load_old, load_new;
+        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO load_old, load_new;
+        REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM load_old, load_new;
+    "#,
+    )
+    .unwrap();
+    assert!(schema.tables["public.users"].grants.is_empty());
+    assert!(schema.views["public.active_users"].grants.is_empty());
+    assert!(schema.sequences["public.user_seq"].grants.is_empty());
+    assert!(schema.functions["public.user_fn()"].grants.is_empty());
+}
+
+#[test]
+fn schema_wide_revoke_grant_option_preserves_privilege() {
+    let schema = parse_sql_string(
+        r#"
+        CREATE TABLE users (id integer);
+        GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader WITH GRANT OPTION;
+        REVOKE GRANT OPTION FOR SELECT ON ALL TABLES IN SCHEMA public FROM reader;
+    "#,
+    )
+    .unwrap();
+    let grants = &schema.tables["public.users"].grants;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grantee, "reader");
+    assert!(grants[0].privileges.contains(&Privilege::Select));
+    assert!(!grants[0].with_grant_option);
+}
+
+#[test]
+fn unmanaged_database_revoke_is_not_claimed() {
+    assert!(parse_sql_string("REVOKE CONNECT ON DATABASE app FROM load_old CASCADE;").is_ok());
+}
+
+#[test]
+fn supported_revokes_reject_grant_chains() {
+    for statement in [
+        "REVOKE SELECT ON users FROM reader CASCADE;",
+        "REVOKE SELECT ON users FROM reader GRANTED BY owner;",
+        "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM reader CASCADE;",
+        "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM reader GRANTED BY owner;",
+    ] {
+        assert!(parse_sql_string(statement).is_err(), "{statement}");
+    }
+}
+
+#[test]
+fn parses_grant_to_multiple_grantees_on_sequence() {
+    let sql = r#"
+        CREATE SEQUENCE user_id_seq;
+        GRANT USAGE ON SEQUENCE user_id_seq TO load_old, load_new;
+    "#;
+    let schema = parse_sql_string(sql).unwrap();
+    let grants = &schema.sequences.get("public.user_id_seq").unwrap().grants;
+    assert_eq!(grants.len(), 2);
+    assert!(grants.iter().any(|grant| grant.grantee == "load_old"));
+    assert!(grants.iter().any(|grant| grant.grantee == "load_new"));
+    assert!(grants
+        .iter()
+        .all(|grant| grant.privileges.contains(&Privilege::Usage)));
+    assert!(grants.iter().all(|grant| !grant.with_grant_option));
+}
+
+#[test]
 fn parses_grant_with_table_keyword() {
     let sql = r#"
         CREATE TABLE products (id INTEGER PRIMARY KEY);
@@ -3547,15 +3955,57 @@ fn parses_grant_with_grant_option() {
 }
 
 #[test]
+fn schema_wide_grants_fold_unquoted_schema_names() {
+    let schema = parse_sql_string(
+        r#"CREATE SCHEMA "MiXeD";
+           CREATE TABLE "MiXeD".items (id integer);
+           GRANT SELECT ON ALL TABLES IN SCHEMA MIXED TO reader;
+           REVOKE SELECT ON ALL TABLES IN SCHEMA mixed FROM reader;"#,
+    )
+    .unwrap();
+    assert!(schema.tables["MiXeD.items"].grants.is_empty());
+}
+
+#[test]
+fn current_user_and_current_role_grants_alias_but_quoted_names_do_not() {
+    let schema = parse_sql_string(
+        r#"CREATE TABLE items (id integer);
+           GRANT SELECT ON items TO CURRENT_USER, current_role, "current_user", "CURRENT_ROLE";
+           REVOKE SELECT ON items FROM current_user;"#,
+    )
+    .unwrap();
+    let grantees: BTreeSet<_> = schema.tables["public.items"]
+        .grants
+        .iter()
+        .map(|grant| grant.grantee.as_str())
+        .collect();
+    assert_eq!(
+        grantees,
+        BTreeSet::from(["\0CURRENT_ROLE", "\0current_user"])
+    );
+}
+
+#[test]
 fn parses_grant_to_public() {
-    let sql = r#"
-        CREATE TABLE users (id INTEGER PRIMARY KEY);
-        GRANT SELECT ON users TO PUBLIC;
-    "#;
-    let schema = parse_sql_string(sql).unwrap();
-    let table = schema.tables.get("public.users").unwrap();
-    assert_eq!(table.grants.len(), 1);
-    assert_eq!(table.grants[0].grantee, "PUBLIC");
+    let schema = parse_sql_string(
+        r#"CREATE TABLE users (id integer);
+           GRANT SELECT ON users TO PuBlIc, "public", "Public", "PUBLIC", "current_user", CURRENT_USER;"#,
+    )
+    .unwrap();
+    let grants = &schema.tables["public.users"].grants;
+    assert_eq!(
+        grants
+            .iter()
+            .map(|grant| grant.grantee.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([
+            "PUBLIC",
+            "\0PUBLIC",
+            "Public",
+            "\0current_user",
+            "CURRENT_ROLE"
+        ])
+    );
 }
 
 #[test]
@@ -4266,14 +4716,21 @@ ALTER TABLE users RENAME CONSTRAINT users_email_idx TO users_email_index;
 #[test]
 fn parses_alter_default_privileges_for_role_in_schema() {
     let sql = r#"
-        ALTER DEFAULT PRIVILEGES FOR ROLE admin IN SCHEMA public
-        GRANT SELECT, INSERT ON TABLES TO app_user;
+        ALTER DEFAULT PRIVILEGES FOR ROLE ADMIN IN SCHEMA public
+        GRANT SELECT, INSERT ON TABLES TO APP_User, "App_User";
     "#;
 
     let schema = parse_sql_string(sql).unwrap();
-    assert_eq!(schema.default_privileges.len(), 1);
-
-    let dp = &schema.default_privileges[0];
+    assert_eq!(schema.default_privileges.len(), 2);
+    let dp = schema
+        .default_privileges
+        .iter()
+        .find(|dp| dp.grantee == "app_user")
+        .unwrap();
+    assert!(schema
+        .default_privileges
+        .iter()
+        .any(|dp| dp.grantee == "App_User"));
     assert_eq!(dp.target_role, "admin");
     assert_eq!(dp.schema, Some("public".to_string()));
     assert_eq!(dp.object_type, DefaultPrivilegeObjectType::Tables);
@@ -4281,6 +4738,19 @@ fn parses_alter_default_privileges_for_role_in_schema() {
     assert!(dp.privileges.contains(&Privilege::Select));
     assert!(dp.privileges.contains(&Privilege::Insert));
     assert!(!dp.with_grant_option);
+}
+
+#[test]
+fn cascading_object_revokes_require_a_grant_chain_model() {
+    let error = parse_sql_string(
+        "CREATE TABLE users (id integer);
+         GRANT SELECT ON users TO reader WITH GRANT OPTION;
+         REVOKE GRANT OPTION FOR SELECT ON users FROM reader CASCADE;",
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("REVOKE ... CASCADE is unsupported"));
 }
 
 #[test]

@@ -25,10 +25,10 @@ pub use dependencies::{
     extract_table_references, topological_sort, ObjectRef,
 };
 pub use loader::load_schema_sources;
+pub(crate) use loader::{load_schema_structure, replay_authorization, AuthorizationSource};
 pub use unrecognized::{find_unrecognized_statements, UnrecognizedStatement};
 
 use crate::model::*;
-use crate::pg::sqlgen::strip_ident_quotes;
 use crate::util::{normalize_sql_whitespace, Result, SchemaError};
 use sqlparser::ast::{
     Action, AlterDefaultPrivileges, AlterDefaultPrivilegesAction, AlterDefaultPrivilegesObjectType,
@@ -51,7 +51,7 @@ use comments::{apply_comment_statement, CommentStatement};
 use functions::parse_create_function;
 use grants::{
     all_privileges_for, apply_default_privileges_grant, apply_default_privileges_revoke,
-    parse_grant_statements, parse_revoke_statements,
+    parse_authorization_statements,
 };
 use ownership::parse_owner_statements;
 use preprocess::preprocess_sql;
@@ -89,7 +89,19 @@ pub fn parse_sql_string(sql: &str) -> Result<Schema> {
 /// strict behavior (tests, library consumers that do not want to mutate
 /// process-wide env vars) should prefer this over `parse_sql_string`.
 pub fn parse_sql_string_with_strict(sql: &str, strict: bool) -> Result<Schema> {
-    let schema = parse_sql_string_inner(sql)?;
+    parse_sql_string_with_options(sql, strict, true).map(|(schema, _)| schema)
+}
+
+fn parse_sql_structure(sql: &str) -> Result<(Schema, Vec<AlterDefaultPrivileges>)> {
+    parse_sql_string_with_options(sql, strict_mode_from_env(), false)
+}
+
+fn parse_sql_string_with_options(
+    sql: &str,
+    strict: bool,
+    authorization: bool,
+) -> Result<(Schema, Vec<AlterDefaultPrivileges>)> {
+    let (schema, default_privileges) = parse_sql_string_inner(sql, authorization)?;
     let unrecognized = find_unrecognized_statements(sql);
     for finding in &unrecognized {
         eprintln!("{}", finding.warning_message());
@@ -105,7 +117,7 @@ pub fn parse_sql_string_with_strict(sql: &str, strict: bool) -> Result<Schema> {
             unrecognized.len()
         )));
     }
-    Ok(schema)
+    Ok((schema, default_privileges))
 }
 
 fn update_attached_orders(
@@ -143,7 +155,15 @@ fn update_attached_orders(
     }
 }
 
-fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
+fn parse_sql_string_inner(
+    sql: &str,
+    authorization: bool,
+) -> Result<(Schema, Vec<AlterDefaultPrivileges>)> {
+    if sql.as_bytes().contains(&0) {
+        return Err(SchemaError::ParseError(
+            "SQL input contains a NUL byte".into(),
+        ));
+    }
     let preprocessed_sql = preprocess_sql(sql);
     let dialect = PostgreSqlDialect {};
     let statements = Parser::parse_sql(&dialect, &preprocessed_sql)
@@ -154,6 +174,7 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
     let _ = take_overlong_identifiers();
 
     let mut schema = Schema::new();
+    let mut default_privileges = Vec::new();
 
     for statement in statements {
         match statement {
@@ -286,10 +307,17 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
                         let parsed_roles: Vec<String> = to
                             .iter()
                             .flat_map(|owners: &Vec<sqlparser::ast::Owner>| {
-                                owners.iter().map(|o| strip_ident_quotes(&o.to_string()))
+                                owners.iter().map(|owner| match owner {
+                                    Owner::Ident(ident) => role_ident(ident),
+                                    Owner::CurrentRole => "current_role".to_string(),
+                                    Owner::CurrentUser => "current_user".to_string(),
+                                    Owner::SessionUser => "session_user".to_string(),
+                                })
                             })
                             .collect();
-                        if parsed_roles.is_empty() {
+                        if parsed_roles.is_empty()
+                            || parsed_roles.iter().any(|role| role == "public")
+                        {
                             vec!["public".to_string()]
                         } else {
                             parsed_roles
@@ -854,7 +882,11 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
                 }
             }
             Statement::AlterDefaultPrivileges(adp) => {
-                apply_alter_default_privileges(adp, &mut schema);
+                if authorization {
+                    apply_alter_default_privileges(adp, &mut schema);
+                } else {
+                    default_privileges.push(adp);
+                }
             }
             Statement::CreateFunction(CreateFunction {
                 name,
@@ -1559,14 +1591,15 @@ fn parse_sql_string_inner(sql: &str) -> Result<Schema> {
     }
 
     parse_owner_statements(sql, &mut schema);
-    parse_grant_statements(sql, &mut schema)?;
-    parse_revoke_statements(sql, &mut schema)?;
+    if authorization {
+        parse_authorization_statements(sql, &mut schema)?;
+    }
 
     schema.pending_policies = schema.finalize_partial();
 
     schema.overlong_identifiers = classify_overlong_identifiers(&schema).into();
 
-    Ok(schema)
+    Ok((schema, default_privileges))
 }
 
 /// Collects every declared identifier longer than 63 bytes for the lint.
@@ -1971,9 +2004,16 @@ fn convert_privileges(
     }
 }
 
-/// Returns the role names a `Grantee` resolves to. `PUBLIC` is stored as
-/// the literal string `"PUBLIC"` to stay consistent with `pg_default_acl`
-/// introspection, which always emits uppercase `PUBLIC`. Grantees with no
+fn role_ident(ident: &sqlparser::ast::Ident) -> String {
+    if ident.quote_style.is_none() {
+        ident.value.to_ascii_lowercase()
+    } else {
+        crate::util::encode_role_name(&ident.value)
+    }
+}
+
+/// Returns the role name a `Grantee` resolves to. The `PUBLIC` pseudo-role is
+/// stored as `"PUBLIC"`. Grantees with no
 /// name are skipped silently — sqlparser never populates this for
 /// `ALTER DEFAULT PRIVILEGES` grantees. Host-qualified principals
 /// (`GranteeName::UserHost`, a MySQL/Redshift-dialect construct with no
@@ -1985,7 +2025,17 @@ fn grantee_to_role_name(grantee: &Grantee) -> Option<String> {
         return Some("PUBLIC".to_string());
     }
     match grantee.name.as_ref()? {
-        GranteeName::ObjectName(object_name) => Some(strip_ident_quotes(&object_name.to_string())),
+        GranteeName::ObjectName(object_name) => {
+            let [part] = object_name.0.as_slice() else {
+                return None;
+            };
+            let role = role_ident(part.as_ident()?);
+            Some(if role == "public" {
+                "PUBLIC".into()
+            } else {
+                role
+            })
+        }
         GranteeName::UserHost { user, host } => {
             eprintln!("{}", format_user_host_grantee_skip(user, host));
             None
@@ -2005,11 +2055,20 @@ fn format_user_host_grantee_skip(
     )
 }
 
-fn apply_alter_default_privileges(adp: AlterDefaultPrivileges, schema: &mut Schema) {
+pub(super) fn apply_alter_default_privileges(adp: AlterDefaultPrivileges, schema: &mut Schema) {
     let target_roles: Vec<String> = if adp.for_roles.is_empty() {
         vec!["CURRENT_ROLE".to_string()]
     } else {
-        adp.for_roles.into_iter().map(|i| i.value).collect()
+        adp.for_roles
+            .iter()
+            .map(|ident| {
+                if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_role") {
+                    "CURRENT_ROLE".to_string()
+                } else {
+                    role_ident(ident)
+                }
+            })
+            .collect()
     };
 
     let schema_scopes: Vec<Option<String>> = if adp.in_schemas.is_empty() {
@@ -2040,7 +2099,7 @@ fn apply_alter_default_privileges(adp: AlterDefaultPrivileges, schema: &mut Sche
             );
         }
         AlterDefaultPrivilegesAction::Revoke {
-            grant_option_for: _,
+            grant_option_for,
             privileges,
             object_type,
             grantees,
@@ -2057,6 +2116,7 @@ fn apply_alter_default_privileges(adp: AlterDefaultPrivileges, schema: &mut Sche
                 model_object_type,
                 &grantee_names,
                 model_privileges,
+                grant_option_for,
             );
         }
     }

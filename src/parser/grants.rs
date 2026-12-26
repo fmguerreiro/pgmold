@@ -1,9 +1,44 @@
 use crate::model::*;
-use crate::util::Result;
+use crate::util::{Result, SchemaError};
 use regex::Regex;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
+use super::preprocess::{protect_quoted_content, restore_quoted_content, strip_comments};
 use super::util::unquote_ident;
+
+macro_rules! grantee_pattern {
+    () => {
+        r#"(?:"(?:[^"]|"")+"|[\w$]+)"#
+    };
+}
+const GRANTEE_LIST: &str = concat!(
+    r"(?:GROUP\s+)?",
+    grantee_pattern!(),
+    r"(?:\s*,\s*(?:GROUP\s+)?",
+    grantee_pattern!(),
+    ")*"
+);
+
+fn grantees(list: &str) -> impl Iterator<Item = String> + '_ {
+    static GRANTEE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(r"(?i)(?:GROUP\s+)?(", grantee_pattern!(), ")")).unwrap()
+    });
+    GRANTEE.captures_iter(list).map(|recipient| {
+        let name = recipient.get(1).unwrap().as_str();
+        if name.eq_ignore_ascii_case("public") || name == "\"public\"" {
+            "PUBLIC".into()
+        } else if name.starts_with('"') {
+            crate::util::encode_role_name(&name[1..name.len() - 1].replace("\"\"", "\""))
+        } else if name.eq_ignore_ascii_case("current_user")
+            || name.eq_ignore_ascii_case("current_role")
+        {
+            "CURRENT_ROLE".into()
+        } else {
+            name.to_ascii_lowercase()
+        }
+    })
+}
 
 fn parse_privileges(privileges_str: &str, object_type: Option<&str>) -> BTreeSet<Privilege> {
     let mut privileges = BTreeSet::new();
@@ -72,104 +107,181 @@ fn parse_privileges(privileges_str: &str, object_type: Option<&str>) -> BTreeSet
     privileges
 }
 
-fn parse_grant_all_in_schema(sql: &str, schema: &mut Schema) {
-    let re = Regex::new(
-        r#"(?i)GRANT\s+(.+?)\s+ON\s+ALL\s+(TABLES|SEQUENCES|FUNCTIONS)\s+IN\s+SCHEMA\s+("[^"]+"|\w+)\s+TO\s+("[^"]+"|\w+|PUBLIC)\s*(WITH\s+GRANT\s+OPTION)?\s*;"#
-    ).unwrap();
+fn parse_all_in_schema(sql: &str, schema: &mut Schema, revoke: bool) -> Result<()> {
+    static GRANT_ALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)^GRANT\s+(.+?)\s+ON\s+ALL\s+(TABLES|SEQUENCES|FUNCTIONS)\s+IN\s+SCHEMA\s+("(?:[^"]|"")+"|[\w$]+)\s+TO\s+({GRANTEE_LIST})(?:\s*\b(WITH\s+GRANT\s+OPTION))?(?:\s*\bGRANTED\s+BY\s+(?:"(?:[^"]|"")+"|[\w$]+))?\s*;?\s*$"#
+        )).unwrap()
+    });
+    static REVOKE_ALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)^REVOKE\s+(GRANT\s+OPTION\s+FOR\s+)?(.+?)\s+ON\s+ALL\s+(TABLES|SEQUENCES|FUNCTIONS)\s+IN\s+SCHEMA\s+("(?:[^"]|"")+"|[\w$]+)\s+FROM\s+({GRANTEE_LIST})(?:\s*\bGRANTED\s+BY\s+(?P<grantor>{}))?(?:\s*\b(?:(?P<cascade>CASCADE)|RESTRICT))?\s*;?\s*$"#,
+            grantee_pattern!(),
+        )).unwrap()
+    });
 
-    for cap in re.captures_iter(sql) {
-        let privileges_str = cap.get(1).unwrap().as_str();
-        let object_kind = cap.get(2).unwrap().as_str().to_uppercase();
-        let schema_name = unquote_ident(cap.get(3).unwrap().as_str());
-        let grantee = unquote_ident(cap.get(4).unwrap().as_str());
-        let with_grant_option = cap.get(5).is_some();
+    let captures = if revoke {
+        REVOKE_ALL.captures(sql)
+    } else {
+        GRANT_ALL.captures(sql)
+    };
+    if let Some(cap) = captures {
+        if revoke {
+            reject_unsupported_revoke(&cap)?;
+        }
+        let offset = usize::from(revoke);
+        let privileges_str = cap.get(1 + offset).unwrap().as_str();
+        let object_kind = cap.get(2 + offset).unwrap().as_str().to_uppercase();
+        let raw_schema_name = cap.get(3 + offset).unwrap().as_str();
+        let schema_name = if raw_schema_name.starts_with('"') {
+            unquote_ident(raw_schema_name).to_string()
+        } else {
+            raw_schema_name.to_ascii_lowercase()
+        };
+        let grantee_list = cap.get(4 + offset).unwrap().as_str();
+        let grant_option = cap.get(5).is_some();
 
         let inferred_type = match object_kind.as_str() {
             "TABLES" => "TABLE",
             "SEQUENCES" => "SEQUENCE",
             "FUNCTIONS" => "FUNCTION",
-            _ => continue,
+            _ => unreachable!(),
         };
 
         let privileges = parse_privileges(privileges_str, Some(inferred_type));
         if privileges.is_empty() {
-            continue;
+            return Ok(());
         }
 
-        let grant = Grant {
-            grantee: grantee.to_string(),
-            privileges,
-            with_grant_option,
-        };
+        for grantee in grantees(grantee_list) {
+            let grant = Grant {
+                grantee,
+                privileges: privileges.clone(),
+                with_grant_option: !revoke && grant_option,
+            };
+            let apply = |grants: &mut Vec<Grant>| {
+                if revoke {
+                    revoke_from_grants(
+                        grants,
+                        &grant.grantee,
+                        &grant.privileges,
+                        cap.get(1).is_some(),
+                    );
+                } else {
+                    grants.push(grant.clone());
+                }
+            };
 
-        match object_kind.as_str() {
-            "TABLES" => {
-                let keys: Vec<String> = schema
-                    .tables
-                    .iter()
-                    .filter(|(_, t)| t.schema == schema_name)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in keys {
-                    if let Some(table) = schema.tables.get_mut(&key) {
-                        table.grants.push(grant.clone());
+            match object_kind.as_str() {
+                "TABLES" => {
+                    for table in schema
+                        .tables
+                        .values_mut()
+                        .filter(|t| t.schema == schema_name)
+                    {
+                        apply(&mut table.grants);
+                    }
+                    for view in schema
+                        .views
+                        .values_mut()
+                        .filter(|v| v.schema == schema_name)
+                    {
+                        apply(&mut view.grants);
                     }
                 }
-                let view_keys: Vec<String> = schema
-                    .views
-                    .iter()
-                    .filter(|(_, v)| v.schema == schema_name)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in view_keys {
-                    if let Some(view) = schema.views.get_mut(&key) {
-                        view.grants.push(grant.clone());
+                "SEQUENCES" => {
+                    for seq in schema
+                        .sequences
+                        .values_mut()
+                        .filter(|s| s.schema == schema_name)
+                    {
+                        apply(&mut seq.grants);
                     }
                 }
+                "FUNCTIONS" => {
+                    for func in schema
+                        .functions
+                        .values_mut()
+                        .filter(|f| f.schema == schema_name)
+                    {
+                        apply(&mut func.grants);
+                    }
+                    for aggregate in schema
+                        .aggregates
+                        .values_mut()
+                        .filter(|a| a.schema == schema_name)
+                    {
+                        apply(&mut aggregate.grants);
+                    }
+                }
+                _ => {}
             }
-            "SEQUENCES" => {
-                let keys: Vec<String> = schema
-                    .sequences
-                    .iter()
-                    .filter(|(_, s)| s.schema == schema_name)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in keys {
-                    if let Some(seq) = schema.sequences.get_mut(&key) {
-                        seq.grants.push(grant.clone());
-                    }
-                }
-            }
-            "FUNCTIONS" => {
-                let keys: Vec<String> = schema
-                    .functions
-                    .iter()
-                    .filter(|(_, f)| f.schema == schema_name)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in keys {
-                    if let Some(func) = schema.functions.get_mut(&key) {
-                        func.grants.push(grant.clone());
-                    }
-                }
-            }
-            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn parse_authorization_statements(sql: &str, schema: &mut Schema) -> Result<()> {
+    let stripped = strip_comments(sql);
+    let (protected, replacements) = protect_quoted_content(&stripped);
+    for statement in protected.split(';') {
+        let statement = statement.trim();
+        let is_grant = statement
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("GRANT"));
+        let is_revoke = statement
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("REVOKE"));
+        if !is_grant && !is_revoke {
+            continue;
+        }
+        let restored = restore_quoted_content(statement, &replacements);
+        if is_grant {
+            parse_grant_statements(&restored, schema)?;
+        } else {
+            parse_revoke_statements(&restored, schema)?;
+        }
+    }
+    Ok(())
+}
+
+fn grant_target(object_type: &str, name: &str) -> (PendingGrantObjectType, String) {
+    match object_type {
+        "FUNCTION" => (
+            PendingGrantObjectType::Function,
+            parse_function_signature(name),
+        ),
+        "SCHEMA" => (
+            PendingGrantObjectType::Schema,
+            unquote_ident(name.trim()).to_string(),
+        ),
+        _ => {
+            let (schema, name) = parse_object_name(name);
+            let kind = match object_type {
+                "VIEW" => PendingGrantObjectType::View,
+                "SEQUENCE" => PendingGrantObjectType::Sequence,
+                "TYPE" => PendingGrantObjectType::Enum,
+                _ => PendingGrantObjectType::Table,
+            };
+            (kind, qualified_name(&schema, &name))
         }
     }
 }
 
 pub(super) fn parse_grant_statements(sql: &str, schema: &mut Schema) -> Result<()> {
-    parse_grant_all_in_schema(sql, schema);
+    parse_all_in_schema(sql, schema, false)?;
 
-    let grant_re = Regex::new(
-        r#"(?i)GRANT\s+(.+?)\s+ON\s+(?:(TABLE|VIEW|SEQUENCE|FUNCTION|SCHEMA|TYPE)\s+)?(.+?)\s+TO\s+("[^"]+"|\w+|PUBLIC)\s*(WITH\s+GRANT\s+OPTION)?"#
-    ).unwrap();
+    static GRANT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)^GRANT\s+(.+?)\s+ON\s+(?:(TABLE|VIEW|SEQUENCE|FUNCTION|SCHEMA|TYPE)\s+)?(.+?)\s+TO\s+({GRANTEE_LIST})(?:\s*\b(WITH\s+GRANT\s+OPTION))?(?:\s*\bGRANTED\s+BY\s+(?:"(?:[^"]|"")+"|[\w$]+))?\s*;?\s*$"#
+        )).unwrap()
+    });
 
-    for cap in grant_re.captures_iter(sql) {
+    for cap in GRANT.captures_iter(sql) {
         let privileges_str = cap.get(1).unwrap().as_str();
         let object_type = cap.get(2).map(|m| m.as_str().to_uppercase());
         let object_name_raw = cap.get(3).unwrap().as_str();
-        let grantee = unquote_ident(cap.get(4).unwrap().as_str());
+        let grantee_list = cap.get(4).unwrap().as_str();
         let with_grant_option = cap.get(5).is_some();
 
         if object_name_raw.to_uppercase().starts_with("ALL ") {
@@ -182,215 +294,87 @@ pub(super) fn parse_grant_statements(sql: &str, schema: &mut Schema) -> Result<(
             continue;
         }
 
-        let grant = Grant {
-            grantee: grantee.to_string(),
-            privileges,
-            with_grant_option,
-        };
-        match inferred_type {
-            "TABLE" | "VIEW" => {
-                let (obj_schema, obj_name) = parse_object_name(object_name_raw);
-                let key = qualified_name(&obj_schema, &obj_name);
-
-                if let Some(table) = schema.tables.get_mut(&key) {
-                    table.grants.push(grant);
-                } else if let Some(view) = schema.views.get_mut(&key) {
-                    view.grants.push(grant);
-                } else {
-                    let pending_type = if inferred_type == "VIEW" {
-                        PendingGrantObjectType::View
-                    } else {
-                        PendingGrantObjectType::Table
-                    };
-                    schema.pending_grants.push(PendingGrant {
-                        object_type: pending_type,
-                        object_key: key,
-                        grant,
-                    });
-                }
+        for grantee in grantees(grantee_list) {
+            let grant = Grant {
+                grantee,
+                privileges: privileges.clone(),
+                with_grant_option,
+            };
+            let (object_type, object_key) = grant_target(inferred_type, object_name_raw);
+            if let Some(grants) = schema.resolve_grants_mut(object_type, &object_key) {
+                grants.push(grant);
+            } else {
+                schema.pending_grants.push(PendingGrant {
+                    object_type,
+                    object_key,
+                    grant,
+                });
             }
-            "SEQUENCE" => {
-                let (obj_schema, obj_name) = parse_object_name(object_name_raw);
-                let key = qualified_name(&obj_schema, &obj_name);
-                if let Some(sequence) = schema.sequences.get_mut(&key) {
-                    sequence.grants.push(grant);
-                } else {
-                    schema.pending_grants.push(PendingGrant {
-                        object_type: PendingGrantObjectType::Sequence,
-                        object_key: key,
-                        grant,
-                    });
-                }
-            }
-            "FUNCTION" => {
-                let function_key = parse_function_signature(object_name_raw);
-                if let Some(func) = schema.functions.get_mut(&function_key) {
-                    func.grants.push(grant);
-                } else {
-                    schema.pending_grants.push(PendingGrant {
-                        object_type: PendingGrantObjectType::Function,
-                        object_key: function_key,
-                        grant,
-                    });
-                }
-            }
-            "SCHEMA" => {
-                let schema_name = unquote_ident(object_name_raw.trim());
-                if let Some(pg_schema) = schema.schemas.get_mut(schema_name) {
-                    pg_schema.grants.push(grant);
-                } else {
-                    schema.pending_grants.push(PendingGrant {
-                        object_type: PendingGrantObjectType::Schema,
-                        object_key: schema_name.to_string(),
-                        grant,
-                    });
-                }
-            }
-            "TYPE" => {
-                let (obj_schema, obj_name) = parse_object_name(object_name_raw);
-                let key = qualified_name(&obj_schema, &obj_name);
-
-                if let Some(enum_type) = schema.enums.get_mut(&key) {
-                    enum_type.grants.push(grant);
-                } else if let Some(domain) = schema.domains.get_mut(&key) {
-                    domain.grants.push(grant);
-                } else {
-                    schema.pending_grants.push(PendingGrant {
-                        object_type: PendingGrantObjectType::Enum,
-                        object_key: key,
-                        grant,
-                    });
-                }
-            }
-            _ => {}
         }
     }
 
     Ok(())
 }
 
-pub(super) fn parse_revoke_statements(sql: &str, schema: &mut Schema) -> Result<()> {
-    let revoke_re = Regex::new(
-        r#"(?i)REVOKE\s+(GRANT\s+OPTION\s+FOR\s+)?(.+?)\s+ON\s+(?:(TABLE|VIEW|SEQUENCE|FUNCTION|SCHEMA|TYPE)\s+)?(.+?)\s+FROM\s+("[^"]+"|\w+|PUBLIC)\s*;"#
-    ).unwrap();
+fn reject_unsupported_revoke(cap: &regex::Captures<'_>) -> Result<()> {
+    if cap.name("grantor").is_some() {
+        return Err(SchemaError::ParseError(
+            "REVOKE ... GRANTED BY is unsupported because object grants do not track grantors"
+                .into(),
+        ));
+    }
+    if cap.name("cascade").is_some() {
+        return Err(SchemaError::ParseError(
+            "REVOKE ... CASCADE is unsupported because object grants do not track grant chains"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
-    for cap in revoke_re.captures_iter(sql) {
+pub(super) fn parse_revoke_statements(sql: &str, schema: &mut Schema) -> Result<()> {
+    parse_all_in_schema(sql, schema, true)?;
+    static REVOKE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)^REVOKE\s+(GRANT\s+OPTION\s+FOR\s+)?(.+?)\s+ON\s+(?:(TABLE|VIEW|SEQUENCE|FUNCTION|SCHEMA|TYPE)\s+)?(.+?)\s+FROM\s+({GRANTEE_LIST})(?:\s*\bGRANTED\s+BY\s+(?P<grantor>{}))?(?:\s*\b(?:(?P<cascade>CASCADE)|RESTRICT))?\s*;?\s*$"#,
+            grantee_pattern!(),
+        )).unwrap()
+    });
+
+    for cap in REVOKE.captures_iter(sql) {
+        let object_name_raw = cap.get(4).unwrap().as_str();
+        static UNSUPPORTED_OBJECT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^(DATABASE|DOMAIN|FOREIGN\s+DATA\s+WRAPPER|FOREIGN\s+SERVER|LANGUAGE|LARGE\s+OBJECT|PARAMETER|PROCEDURE|ROUTINE|TABLESPACE)\s+").unwrap()
+        });
+        if (cap.get(3).is_none() && UNSUPPORTED_OBJECT.is_match(object_name_raw))
+            || object_name_raw.to_uppercase().starts_with("ALL ")
+        {
+            continue;
+        }
+        reject_unsupported_revoke(&cap)?;
         let grant_option_for = cap.get(1).is_some();
         let privileges_str = cap.get(2).unwrap().as_str();
         let object_type = cap.get(3).map(|m| m.as_str().to_uppercase());
-        let object_name_raw = cap.get(4).unwrap().as_str();
-        let grantee = unquote_ident(cap.get(5).unwrap().as_str());
-
-        if object_name_raw.to_uppercase().starts_with("ALL ") {
-            continue;
-        }
+        let grantee_list = cap.get(5).unwrap().as_str();
 
         let inferred_type = object_type.as_deref().unwrap_or("TABLE");
         let privileges = parse_privileges(privileges_str, Some(inferred_type));
         if privileges.is_empty() {
             continue;
         }
-        match inferred_type {
-            "TABLE" | "VIEW" => {
-                let (obj_schema, obj_name) = parse_object_name(object_name_raw);
-                let key = qualified_name(&obj_schema, &obj_name);
-
-                if let Some(table) = schema.tables.get_mut(&key) {
-                    revoke_from_grants(&mut table.grants, grantee, &privileges, grant_option_for);
-                } else if let Some(view) = schema.views.get_mut(&key) {
-                    revoke_from_grants(&mut view.grants, grantee, &privileges, grant_option_for);
-                } else {
-                    let pending_type = if inferred_type == "VIEW" {
-                        PendingGrantObjectType::View
-                    } else {
-                        PendingGrantObjectType::Table
-                    };
-                    schema.pending_revokes.push(PendingRevoke {
-                        object_type: pending_type,
-                        object_key: key,
-                        grantee: grantee.to_string(),
-                        privileges,
-                        grant_option_for,
-                    });
-                }
+        for grantee in grantees(grantee_list) {
+            let (object_type, object_key) = grant_target(inferred_type, object_name_raw);
+            if let Some(grants) = schema.resolve_grants_mut(object_type, &object_key) {
+                revoke_from_grants(grants, &grantee, &privileges, grant_option_for);
+            } else {
+                schema.pending_revokes.push(PendingRevoke {
+                    object_type,
+                    object_key,
+                    grantee,
+                    privileges: privileges.clone(),
+                    grant_option_for,
+                });
             }
-            "SEQUENCE" => {
-                let (obj_schema, obj_name) = parse_object_name(object_name_raw);
-                let key = qualified_name(&obj_schema, &obj_name);
-                if let Some(sequence) = schema.sequences.get_mut(&key) {
-                    revoke_from_grants(
-                        &mut sequence.grants,
-                        grantee,
-                        &privileges,
-                        grant_option_for,
-                    );
-                } else {
-                    schema.pending_revokes.push(PendingRevoke {
-                        object_type: PendingGrantObjectType::Sequence,
-                        object_key: key,
-                        grantee: grantee.to_string(),
-                        privileges,
-                        grant_option_for,
-                    });
-                }
-            }
-            "FUNCTION" => {
-                let function_key = parse_function_signature(object_name_raw);
-                if let Some(func) = schema.functions.get_mut(&function_key) {
-                    revoke_from_grants(&mut func.grants, grantee, &privileges, grant_option_for);
-                } else {
-                    schema.pending_revokes.push(PendingRevoke {
-                        object_type: PendingGrantObjectType::Function,
-                        object_key: function_key,
-                        grantee: grantee.to_string(),
-                        privileges,
-                        grant_option_for,
-                    });
-                }
-            }
-            "SCHEMA" => {
-                let schema_name = unquote_ident(object_name_raw.trim());
-                if let Some(pg_schema) = schema.schemas.get_mut(schema_name) {
-                    revoke_from_grants(
-                        &mut pg_schema.grants,
-                        grantee,
-                        &privileges,
-                        grant_option_for,
-                    );
-                } else {
-                    schema.pending_revokes.push(PendingRevoke {
-                        object_type: PendingGrantObjectType::Schema,
-                        object_key: schema_name.to_string(),
-                        grantee: grantee.to_string(),
-                        privileges,
-                        grant_option_for,
-                    });
-                }
-            }
-            "TYPE" => {
-                let (obj_schema, obj_name) = parse_object_name(object_name_raw);
-                let key = qualified_name(&obj_schema, &obj_name);
-
-                if let Some(enum_type) = schema.enums.get_mut(&key) {
-                    revoke_from_grants(
-                        &mut enum_type.grants,
-                        grantee,
-                        &privileges,
-                        grant_option_for,
-                    );
-                } else if let Some(domain) = schema.domains.get_mut(&key) {
-                    revoke_from_grants(&mut domain.grants, grantee, &privileges, grant_option_for);
-                } else {
-                    schema.pending_revokes.push(PendingRevoke {
-                        object_type: PendingGrantObjectType::Enum,
-                        object_key: key,
-                        grantee: grantee.to_string(),
-                        privileges,
-                        grant_option_for,
-                    });
-                }
-            }
-            _ => {}
         }
     }
 
@@ -429,9 +413,6 @@ pub(super) fn apply_default_privileges_grant(
     }
 }
 
-/// Removes `privs_to_revoke` from any matching default privilege record on
-/// `schema.default_privileges`, dropping records that end up empty. Called
-/// from the AST handler for `ALTER DEFAULT PRIVILEGES ... REVOKE`.
 pub(super) fn apply_default_privileges_revoke(
     schema: &mut Schema,
     target_roles: &[String],
@@ -439,11 +420,13 @@ pub(super) fn apply_default_privileges_revoke(
     object_type: DefaultPrivilegeObjectType,
     grantees: &[String],
     privs_to_revoke: BTreeSet<Privilege>,
+    grant_option_for: bool,
 ) {
     if privs_to_revoke.is_empty() || grantees.is_empty() {
         return;
     }
 
+    let mut downgraded = Vec::new();
     for dp in &mut schema.default_privileges {
         if !target_roles.contains(&dp.target_role) {
             continue;
@@ -457,14 +440,32 @@ pub(super) fn apply_default_privileges_revoke(
         if !grantees.contains(&dp.grantee) {
             continue;
         }
-        for privilege in &privs_to_revoke {
-            dp.privileges.remove(privilege);
+        if grant_option_for {
+            if dp.with_grant_option {
+                let privileges: BTreeSet<_> = dp
+                    .privileges
+                    .intersection(&privs_to_revoke)
+                    .cloned()
+                    .collect();
+                if !privileges.is_empty() {
+                    let mut plain = dp.clone();
+                    plain.privileges = privileges;
+                    plain.with_grant_option = false;
+                    downgraded.push(plain);
+                    dp.privileges
+                        .retain(|privilege| !privs_to_revoke.contains(privilege));
+                }
+            }
+        } else {
+            dp.privileges
+                .retain(|privilege| !privs_to_revoke.contains(privilege));
         }
     }
 
     schema
         .default_privileges
         .retain(|dp| !dp.privileges.is_empty());
+    schema.default_privileges.extend(downgraded);
 }
 
 /// Returns the canonical `ALL` privilege set for `object_type`, matching
@@ -574,6 +575,122 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_privilege_transition_sequences() {
+        let roles = vec!["admin".to_string()];
+        let scopes = vec![Some("public".to_string())];
+        let grantees = vec!["reader".to_string()];
+        for sequence in 0..256 {
+            let mut schema = Schema::new();
+            let mut access = false;
+            let mut option = false;
+            for step in 0..4 {
+                let action = (sequence >> (step * 2)) & 3;
+                let privileges = [Privilege::Select].into_iter().collect();
+                match action {
+                    0 | 1 => {
+                        apply_default_privileges_grant(
+                            &mut schema,
+                            &roles,
+                            &scopes,
+                            DefaultPrivilegeObjectType::Tables,
+                            &grantees,
+                            privileges,
+                            action == 1,
+                        );
+                        access = true;
+                        option |= action == 1;
+                    }
+                    2 | 3 => {
+                        apply_default_privileges_revoke(
+                            &mut schema,
+                            &roles,
+                            &scopes,
+                            DefaultPrivilegeObjectType::Tables,
+                            &grantees,
+                            privileges,
+                            action == 3,
+                        );
+                        if action == 2 {
+                            access = false;
+                        }
+                        option = false;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let grants: Vec<_> = schema
+                .default_privileges
+                .iter()
+                .filter(|dp| dp.privileges.contains(&Privilege::Select))
+                .collect();
+            assert_eq!(!grants.is_empty(), access, "sequence {sequence}");
+            assert_eq!(
+                grants.iter().any(|dp| dp.with_grant_option),
+                option,
+                "sequence {sequence}"
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_requires_valid_statement_endings() {
+        let mut schema = Schema::default();
+        parse_authorization_statements(
+            "GRANT SELECT ON missing TO reader BOGUS; \
+             GRANT SELECT ON missing TO reader GRANTED BY owner; \
+             REVOKE SELECT ON missing FROM reader BOGUS;",
+            &mut schema,
+        )
+        .unwrap();
+        assert_eq!(schema.pending_grants.len(), 1);
+        assert!(schema.pending_revokes.is_empty());
+    }
+
+    #[test]
+    fn incomplete_grantee_list_is_not_partially_applied() {
+        let mut schema = Schema::default();
+        parse_grant_statements(
+            "GRANT SELECT ON missing TO reader, app-invalid;",
+            &mut schema,
+        )
+        .unwrap();
+        assert!(schema.pending_grants.is_empty());
+    }
+
+    #[test]
+    fn revoke_lists_apply_to_pending_grants() {
+        let mut schema = Schema::default();
+        parse_revoke_statements(
+            r#"REVOKE SELECT ON missing FROM app$worker, "Mixed, Role", "quote""role";"#,
+            &mut schema,
+        )
+        .unwrap();
+        let names: Vec<_> = schema
+            .pending_revokes
+            .iter()
+            .map(|r| r.grantee.as_str())
+            .collect();
+        assert_eq!(names, ["app$worker", "Mixed, Role", "quote\"role"]);
+    }
+
+    #[test]
+    fn multiple_grantees_are_pending_when_object_is_absent() {
+        let mut schema = Schema::default();
+        parse_grant_statements(
+            "GRANT SELECT ON missing TO load_old, load_new WITH GRANT OPTION;",
+            &mut schema,
+        )
+        .unwrap();
+        assert_eq!(schema.pending_grants.len(), 2);
+        for (pending, name) in schema.pending_grants.iter().zip(["load_old", "load_new"]) {
+            assert_eq!(pending.object_key, "public.missing");
+            assert_eq!(pending.grant.grantee, name);
+            assert!(pending.grant.privileges.contains(&Privilege::Select));
+            assert!(pending.grant.with_grant_option);
+        }
+    }
 
     #[test]
     fn parse_function_signature_normalizes_type_aliases() {

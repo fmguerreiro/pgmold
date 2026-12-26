@@ -15,6 +15,23 @@ use thiserror::Error;
 use crate::model::{PartitionBound, PgType, Table};
 use crate::parser::util::{truncate_to_bytes_raw, PG_MAX_IDENTIFIER_LENGTH};
 
+// PostgreSQL role names cannot contain NUL. Escape named roles that would
+// otherwise render as an existing role keyword or pseudo-role sentinel.
+pub(crate) fn encode_role_name(role: &str) -> String {
+    if matches!(
+        role,
+        "PUBLIC" | "CURRENT_ROLE" | "current_role" | "current_user" | "session_user"
+    ) {
+        format!("\0{role}")
+    } else {
+        role.to_string()
+    }
+}
+
+pub(crate) fn decode_role_name(role: &str) -> &str {
+    role.strip_prefix('\0').unwrap_or(role)
+}
+
 /// Remove references to the parent relation when replaying expressions on a child.
 pub(crate) fn unqualify_table_columns(expression: &str, table: &Table) -> String {
     let dialect = PostgreSqlDialect {};

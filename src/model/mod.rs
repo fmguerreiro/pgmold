@@ -1778,7 +1778,7 @@ impl Schema {
 
     /// Resolves the grants vector for a given object type and key.
     /// Handles Table/View and Enum/Domain fallback logic.
-    fn resolve_grants_mut(
+    pub(crate) fn resolve_grants_mut(
         &mut self,
         object_type: PendingGrantObjectType,
         key: &str,
@@ -2099,21 +2099,31 @@ pub fn revoke_from_grants(
     privileges_to_revoke: &BTreeSet<Privilege>,
     grant_option_for: bool,
 ) {
+    let mut revoked_options = Vec::new();
     grants.retain_mut(|grant| {
-        if grant.grantee == grantee {
-            if grant_option_for {
-                grant.with_grant_option = false;
-                true
-            } else {
-                grant
-                    .privileges
-                    .retain(|p| !privileges_to_revoke.contains(p));
-                !grant.privileges.is_empty()
-            }
-        } else {
-            true
+        if grant.grantee != grantee || (grant_option_for && !grant.with_grant_option) {
+            return true;
         }
+        if grant_option_for {
+            let revoked: BTreeSet<_> = grant
+                .privileges
+                .intersection(privileges_to_revoke)
+                .cloned()
+                .collect();
+            if !revoked.is_empty() {
+                revoked_options.push(Grant {
+                    grantee: grant.grantee.clone(),
+                    privileges: revoked,
+                    with_grant_option: false,
+                });
+            }
+        }
+        grant
+            .privileges
+            .retain(|p| !privileges_to_revoke.contains(p));
+        !grant.privileges.is_empty()
     });
+    grants.extend(revoked_options);
 }
 
 fn update_constraint_comment(

@@ -1,55 +1,77 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::model::{DefaultPrivilege, Grant, Privilege, Schema};
+use crate::util::decode_role_name;
 
 use super::{GrantObjectKind, MigrationOp};
 
-fn nonempty_privileges(set: &BTreeSet<Privilege>) -> Option<Vec<Privilege>> {
-    if set.is_empty() {
-        None
-    } else {
-        Some(set.iter().cloned().collect())
-    }
+#[derive(Default)]
+struct EffectiveGrant {
+    privileges: BTreeSet<Privilege>,
+    grant_options: BTreeSet<Privilege>,
 }
 
-struct GrantOptionChange {
-    revoke_grant_option: Option<Vec<Privilege>>,
-    regrant_with_option: Option<Vec<Privilege>>,
-}
-
-fn compute_grant_option_changes(
-    from_privileges: &BTreeSet<Privilege>,
-    to_privileges: &BTreeSet<Privilege>,
-    from_with_grant_option: bool,
-    to_with_grant_option: bool,
-) -> GrantOptionChange {
-    if from_with_grant_option == to_with_grant_option {
-        return GrantOptionChange {
-            revoke_grant_option: None,
-            regrant_with_option: None,
-        };
-    }
-    let common_privs: Vec<Privilege> = from_privileges
-        .intersection(to_privileges)
+fn grant_changes(from: &EffectiveGrant, to: &EffectiveGrant) -> Vec<(Vec<Privilege>, bool, bool)> {
+    let mut changes = Vec::new();
+    let removed: Vec<_> = from
+        .privileges
+        .difference(&to.privileges)
         .cloned()
         .collect();
-    if common_privs.is_empty() {
-        return GrantOptionChange {
-            revoke_grant_option: None,
-            regrant_with_option: None,
-        };
+    if !removed.is_empty() {
+        changes.push((removed, true, false));
     }
-    if from_with_grant_option && !to_with_grant_option {
-        GrantOptionChange {
-            revoke_grant_option: Some(common_privs),
-            regrant_with_option: None,
+    let removed_options: Vec<_> = from
+        .grant_options
+        .difference(&to.grant_options)
+        .filter(|privilege| to.privileges.contains(*privilege))
+        .cloned()
+        .collect();
+    if !removed_options.is_empty() {
+        changes.push((removed_options, true, true));
+    }
+    let added: Vec<_> = to
+        .privileges
+        .difference(&from.privileges)
+        .filter(|privilege| !to.grant_options.contains(*privilege))
+        .cloned()
+        .collect();
+    if !added.is_empty() {
+        changes.push((added, false, false));
+    }
+    let added_options: Vec<_> = to
+        .grant_options
+        .difference(&from.grant_options)
+        .cloned()
+        .collect();
+    if !added_options.is_empty() {
+        changes.push((added_options, false, true));
+    }
+    changes
+}
+
+fn grants_by_grantee<'a>(
+    grants: &'a [Grant],
+    excluded_grant_roles: &HashSet<String>,
+) -> BTreeMap<&'a str, EffectiveGrant> {
+    let mut result: BTreeMap<&str, EffectiveGrant> = BTreeMap::new();
+    for grant in grants {
+        if !excluded_grant_roles.is_empty()
+            && excluded_grant_roles.contains(&decode_role_name(&grant.grantee).to_lowercase())
+        {
+            continue;
         }
-    } else {
-        GrantOptionChange {
-            revoke_grant_option: None,
-            regrant_with_option: Some(common_privs),
+        let effective = result.entry(&grant.grantee).or_default();
+        effective
+            .privileges
+            .extend(grant.privileges.iter().cloned());
+        if grant.with_grant_option {
+            effective
+                .grant_options
+                .extend(grant.privileges.iter().cloned());
         }
     }
+    result
 }
 
 pub(super) fn diff_grants_for_object(
@@ -63,16 +85,8 @@ pub(super) fn diff_grants_for_object(
 ) -> Vec<MigrationOp> {
     let mut ops = Vec::new();
 
-    let from_by_grantee: BTreeMap<&str, &Grant> = from_grants
-        .iter()
-        .filter(|g| !excluded_grant_roles.contains(&g.grantee.to_lowercase()))
-        .map(|g| (g.grantee.as_str(), g))
-        .collect();
-    let to_by_grantee: BTreeMap<&str, &Grant> = to_grants
-        .iter()
-        .filter(|g| !excluded_grant_roles.contains(&g.grantee.to_lowercase()))
-        .map(|g| (g.grantee.as_str(), g))
-        .collect();
+    let from_by_grantee = grants_by_grantee(from_grants, excluded_grant_roles);
+    let to_by_grantee = grants_by_grantee(to_grants, excluded_grant_roles);
 
     let args_owned = args.map(str::to_string);
     let revoke = |grantee: &str, privileges: Vec<Privilege>, revoke_grant_option: bool| {
@@ -98,53 +112,22 @@ pub(super) fn diff_grants_for_object(
         }
     };
 
-    for (grantee, from_grant) in &from_by_grantee {
-        match to_by_grantee.get(grantee) {
-            Some(to_grant) => {
-                let privs_to_revoke: Vec<Privilege> = from_grant
-                    .privileges
-                    .difference(&to_grant.privileges)
-                    .cloned()
-                    .collect();
-                if !privs_to_revoke.is_empty() {
-                    ops.push(revoke(grantee, privs_to_revoke, false));
-                }
+    let empty = EffectiveGrant::default();
+    let grantees: BTreeSet<_> = from_by_grantee
+        .keys()
+        .chain(to_by_grantee.keys())
+        .copied()
+        .collect();
+    for grantee in grantees {
+        let from = from_by_grantee.get(grantee).unwrap_or(&empty);
+        let to = to_by_grantee.get(grantee).unwrap_or(&empty);
 
-                let privs_to_grant: Vec<Privilege> = to_grant
-                    .privileges
-                    .difference(&from_grant.privileges)
-                    .cloned()
-                    .collect();
-                if !privs_to_grant.is_empty() {
-                    ops.push(grant(grantee, privs_to_grant, to_grant.with_grant_option));
-                }
-
-                let grant_option_change = compute_grant_option_changes(
-                    &from_grant.privileges,
-                    &to_grant.privileges,
-                    from_grant.with_grant_option,
-                    to_grant.with_grant_option,
-                );
-                if let Some(privs) = grant_option_change.revoke_grant_option {
-                    ops.push(revoke(grantee, privs, true));
-                }
-                if let Some(privs) = grant_option_change.regrant_with_option {
-                    ops.push(grant(grantee, privs, true));
-                }
-            }
-            None => {
-                if let Some(privs) = nonempty_privileges(&from_grant.privileges) {
-                    ops.push(revoke(grantee, privs, false));
-                }
-            }
-        }
-    }
-
-    for (grantee, to_grant) in &to_by_grantee {
-        if !from_by_grantee.contains_key(grantee) {
-            if let Some(privs) = nonempty_privileges(&to_grant.privileges) {
-                ops.push(grant(grantee, privs, to_grant.with_grant_option));
-            }
+        for (privileges, is_revoke, option) in grant_changes(from, to) {
+            ops.push(if is_revoke {
+                revoke(grantee, privileges, option)
+            } else {
+                grant(grantee, privileges, option)
+            });
         }
     }
 
@@ -159,28 +142,18 @@ pub(super) fn create_grants_for_new_object(
     args: Option<&str>,
     excluded_grant_roles: &HashSet<String>,
 ) -> Vec<MigrationOp> {
-    let args_owned = args.map(str::to_string);
-    grants
-        .iter()
-        .filter(|grant| !excluded_grant_roles.contains(&grant.grantee.to_lowercase()))
-        .filter_map(|grant| {
-            let privs = nonempty_privileges(&grant.privileges)?;
-            Some(MigrationOp::GrantPrivileges {
-                object_kind,
-                schema: schema.to_string(),
-                name: name.to_string(),
-                args: args_owned.clone(),
-                grantee: grant.grantee.clone(),
-                privileges: privs,
-                with_grant_option: grant.with_grant_option,
-            })
-        })
-        .collect()
+    diff_grants_for_object(
+        &[],
+        grants,
+        object_kind,
+        schema,
+        name,
+        args,
+        excluded_grant_roles,
+    )
 }
 
 pub(super) fn diff_default_privileges(from: &Schema, to: &Schema) -> Vec<MigrationOp> {
-    let mut ops = Vec::new();
-
     type DpKey = (String, Option<String>, String, String);
 
     fn dp_key(dp: &DefaultPrivilege) -> DpKey {
@@ -192,74 +165,37 @@ pub(super) fn diff_default_privileges(from: &Schema, to: &Schema) -> Vec<Migrati
         )
     }
 
-    let emit_dp = |dp: &DefaultPrivilege, privileges: Vec<Privilege>, revoke: bool| {
-        MigrationOp::AlterDefaultPrivileges {
-            target_role: dp.target_role.clone(),
-            schema: dp.schema.clone(),
-            object_type: dp.object_type.clone(),
-            grantee: dp.grantee.clone(),
-            privileges,
-            with_grant_option: dp.with_grant_option,
-            revoke,
-        }
-    };
-
-    let from_map: BTreeMap<DpKey, &DefaultPrivilege> = from
-        .default_privileges
-        .iter()
-        .map(|dp| (dp_key(dp), dp))
-        .collect();
-    let to_map: BTreeMap<DpKey, &DefaultPrivilege> = to
-        .default_privileges
-        .iter()
-        .map(|dp| (dp_key(dp), dp))
-        .collect();
-
-    for (key, from_dp) in &from_map {
-        if !to_map.contains_key(key) {
-            if let Some(privs) = nonempty_privileges(&from_dp.privileges) {
-                ops.push(emit_dp(from_dp, privs, true));
+    let mut groups: BTreeMap<DpKey, (&DefaultPrivilege, EffectiveGrant, EffectiveGrant)> =
+        BTreeMap::new();
+    for (schema, is_from) in [(from, true), (to, false)] {
+        for dp in &schema.default_privileges {
+            let group = groups
+                .entry(dp_key(dp))
+                .or_insert_with(|| (dp, EffectiveGrant::default(), EffectiveGrant::default()));
+            let effective = if is_from { &mut group.1 } else { &mut group.2 };
+            effective.privileges.extend(dp.privileges.iter().cloned());
+            if dp.with_grant_option {
+                effective
+                    .grant_options
+                    .extend(dp.privileges.iter().cloned());
             }
         }
     }
 
-    for (key, to_dp) in &to_map {
-        if let Some(from_dp) = from_map.get(key) {
-            let privs_to_revoke: Vec<Privilege> = from_dp
-                .privileges
-                .difference(&to_dp.privileges)
-                .cloned()
-                .collect();
-            let privs_to_grant: Vec<Privilege> = to_dp
-                .privileges
-                .difference(&from_dp.privileges)
-                .cloned()
-                .collect();
-
-            if !privs_to_revoke.is_empty() {
-                ops.push(emit_dp(from_dp, privs_to_revoke, true));
-            }
-
-            if !privs_to_grant.is_empty() {
-                ops.push(emit_dp(to_dp, privs_to_grant, false));
-            }
-
-            if from_dp.with_grant_option != to_dp.with_grant_option {
-                let common_privs: Vec<Privilege> = from_dp
-                    .privileges
-                    .intersection(&to_dp.privileges)
-                    .cloned()
-                    .collect();
-                if !common_privs.is_empty() {
-                    ops.push(emit_dp(from_dp, common_privs.clone(), true));
-                    ops.push(emit_dp(to_dp, common_privs, false));
-                }
-            }
-        } else if let Some(privs) = nonempty_privileges(&to_dp.privileges) {
-            ops.push(emit_dp(to_dp, privs, false));
+    let mut ops = Vec::new();
+    for (_, (dp, from_grant, to_grant)) in groups {
+        for (privileges, revoke, with_grant_option) in grant_changes(&from_grant, &to_grant) {
+            ops.push(MigrationOp::AlterDefaultPrivileges {
+                target_role: dp.target_role.clone(),
+                schema: dp.schema.clone(),
+                object_type: dp.object_type.clone(),
+                grantee: dp.grantee.clone(),
+                privileges,
+                with_grant_option,
+                revoke,
+            });
         }
     }
-
     ops
 }
 
@@ -271,6 +207,62 @@ mod tests {
     use crate::model::{Grant, Privilege};
 
     use super::diff_grants_for_object;
+
+    #[test]
+    fn compares_each_privilege_across_duplicate_grants() {
+        use crate::diff::MigrationOp;
+        use Privilege::{Insert, Select, Update};
+
+        let grant = |privileges, with_grant_option| Grant {
+            grantee: "reader".to_string(),
+            privileges,
+            with_grant_option,
+        };
+        let from = vec![
+            grant(BTreeSet::from([Select, Insert]), true),
+            grant(BTreeSet::from([Select]), false),
+        ];
+        let to = vec![
+            grant(BTreeSet::from([Select]), false),
+            grant(BTreeSet::from([Insert, Update]), true),
+            grant(BTreeSet::from([Insert]), false),
+        ];
+        let diff = |from: &[Grant], to: &[Grant]| {
+            diff_grants_for_object(
+                from,
+                to,
+                GrantObjectKind::Table,
+                "public",
+                "items",
+                None,
+                &HashSet::new(),
+            )
+        };
+        let ops = diff(&from, &to);
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        assert!(ops.iter().any(|op| matches!(op,
+            MigrationOp::RevokePrivileges { privileges, revoke_grant_option: true, .. }
+            if privileges == &[Select]
+        )));
+        assert!(ops.iter().any(|op| matches!(op,
+            MigrationOp::GrantPrivileges { privileges, with_grant_option: true, .. }
+            if privileges == &[Update]
+        )));
+        let mut reversed = to.clone();
+        reversed.reverse();
+        assert!(diff(&to, &reversed).is_empty());
+        assert!(diff(&reversed, &to).is_empty());
+        let created = diff(&[], &to);
+        assert_eq!(created.len(), 2, "{created:?}");
+        assert!(created.iter().any(|op| matches!(op,
+            MigrationOp::GrantPrivileges { privileges, with_grant_option: false, .. }
+            if privileges == &[Select]
+        )));
+        assert!(created.iter().any(|op| matches!(op,
+            MigrationOp::GrantPrivileges { privileges, with_grant_option: true, .. }
+            if privileges == &[Insert, Update]
+        )));
+    }
 
     #[test]
     fn owner_grants_in_db_cause_spurious_revoke() {

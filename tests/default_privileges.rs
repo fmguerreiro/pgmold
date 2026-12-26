@@ -162,6 +162,94 @@ async fn round_trip_default_privileges() {
     );
 }
 
+#[tokio::test]
+async fn ordered_default_privileges_apply_and_converge() {
+    let (_container, url) = setup_postgres().await;
+    let connection = PgConnection::new(&url).await.unwrap();
+    sqlx::query("CREATE ROLE acl_reader")
+        .execute(connection.pool())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let statements = [
+        "GRANT SELECT, UPDATE ON TABLES TO acl_reader WITH GRANT OPTION",
+        "GRANT INSERT ON TABLES TO acl_reader",
+        "REVOKE GRANT OPTION FOR SELECT ON TABLES FROM acl_reader",
+        "REVOKE UPDATE ON TABLES FROM acl_reader",
+        "GRANT DELETE ON TABLES TO acl_reader WITH GRANT OPTION",
+    ];
+    for (i, statement) in statements.iter().enumerate() {
+        std::fs::write(
+            dir.path().join(format!("{i}.sql")),
+            format!("ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public {statement};"),
+        )
+        .unwrap();
+    }
+    let sources: Vec<_> = (0..5)
+        .map(|i| dir.path().join(format!("{i}.sql")).display().to_string())
+        .collect();
+    for (phase, count) in [("initial", 2), ("changed", 5)] {
+        let desired = load_schema_sources(&sources[..count]).unwrap();
+        let before = introspect_schema(&connection, &["public".to_string()], false)
+            .await
+            .unwrap();
+        let ops = compute_diff(&before, &desired)
+            .into_iter()
+            .filter(|op| matches!(op, MigrationOp::AlterDefaultPrivileges { .. }))
+            .collect();
+        let sql = generate_sql(&plan_migration(ops));
+        for stmt in &sql {
+            sqlx::query(stmt)
+                .execute(connection.pool())
+                .await
+                .unwrap_or_else(|e| panic!("Failed to execute: {stmt}: {e}"));
+        }
+        let table = format!("acl_{phase}");
+        sqlx::query(&format!("CREATE TABLE public.{table} (id int)"))
+            .execute(connection.pool())
+            .await
+            .unwrap();
+        for (privilege, expected) in if phase == "initial" {
+            [
+                ("SELECT", true),
+                ("SELECT WITH GRANT OPTION", true),
+                ("INSERT", true),
+                ("INSERT WITH GRANT OPTION", false),
+                ("UPDATE", true),
+                ("DELETE", false),
+                ("DELETE WITH GRANT OPTION", false),
+            ]
+        } else {
+            [
+                ("SELECT", true),
+                ("SELECT WITH GRANT OPTION", false),
+                ("INSERT", true),
+                ("INSERT WITH GRANT OPTION", false),
+                ("UPDATE", false),
+                ("DELETE", true),
+                ("DELETE WITH GRANT OPTION", true),
+            ]
+        } {
+            let actual: bool =
+                sqlx::query_scalar("SELECT has_table_privilege('acl_reader', $1, $2)")
+                    .bind(format!("public.{table}"))
+                    .bind(privilege)
+                    .fetch_one(connection.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(actual, expected, "{phase} {privilege}; SQL: {sql:?}");
+        }
+        let after = introspect_schema(&connection, &["public".to_string()], false)
+            .await
+            .unwrap();
+        let remaining: Vec<_> = compute_diff(&after, &desired)
+            .into_iter()
+            .filter(|op| matches!(op, MigrationOp::AlterDefaultPrivileges { .. }))
+            .collect();
+        assert!(remaining.is_empty(), "{phase}: {remaining:?}");
+    }
+}
+
 #[test]
 fn parses_revoke_default_privileges() {
     let sql = r#"
@@ -237,7 +325,7 @@ fn diff_detects_with_grant_option_change() {
 
     let ops = compute_diff(&from, &to);
 
-    // Should generate revoke + grant to change with_grant_option
+    // Adding the option must not revoke the existing privilege.
     let revoke_count = ops
         .iter()
         .filter(|op| matches!(op, MigrationOp::AlterDefaultPrivileges { revoke: true, .. }))
@@ -253,8 +341,8 @@ fn diff_detects_with_grant_option_change() {
         .count();
 
     assert!(
-        revoke_count >= 1,
-        "Should generate revoke op for with_grant_option change. Ops: {ops:?}"
+        revoke_count == 0,
+        "Should not revoke the existing privilege. Ops: {ops:?}"
     );
     assert!(
         grant_count >= 1,

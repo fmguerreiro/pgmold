@@ -1,4 +1,6 @@
 use regex::Regex;
+use std::borrow::Cow;
+use std::sync::LazyLock;
 
 enum QuotedKind {
     SingleQuotedString,
@@ -19,9 +21,19 @@ fn scan_quoted(sql: &str, index: usize) -> Option<QuotedRun> {
 
     match bytes[index] {
         b'\'' => {
+            let escape = index > 0
+                && matches!(bytes[index - 1], b'e' | b'E')
+                && (index == 1 || {
+                    let preceding = bytes[index - 2];
+                    !preceding.is_ascii_alphanumeric()
+                        && !matches!(preceding, b'_' | b'$')
+                        && preceding.is_ascii()
+                });
             let mut index = index + 1;
             while index < length {
-                if bytes[index] == b'\'' {
+                if escape && bytes[index] == b'\\' {
+                    index = (index + 2).min(length);
+                } else if bytes[index] == b'\'' {
                     index += 1;
                     if index < length && bytes[index] == b'\'' {
                         index += 1;
@@ -51,6 +63,17 @@ fn scan_quoted(sql: &str, index: usize) -> Option<QuotedRun> {
             })
         }
         b'$' => {
+            // Dollar quotes following an identifier need whitespace; otherwise
+            // the dollar sign is part of the unquoted identifier.
+            if index > 0 {
+                let preceding = bytes[index - 1];
+                if preceding.is_ascii_alphanumeric()
+                    || matches!(preceding, b'_' | b'$')
+                    || !preceding.is_ascii()
+                {
+                    return None;
+                }
+            }
             let mut tag_end = index + 1;
             while tag_end < length
                 && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_')
@@ -274,11 +297,34 @@ pub(super) fn protect_quoted_content(sql: &str) -> (String, Vec<(String, String)
     (result, replacements)
 }
 
-fn restore_quoted_content(mut sql: String, replacements: &[(String, String)]) -> String {
-    for (placeholder, original) in replacements {
-        sql = sql.replace(placeholder.as_str(), original.as_str());
+pub(super) fn restore_quoted_content<'a>(
+    sql: &'a str,
+    replacements: &[(String, String)],
+) -> Cow<'a, str> {
+    static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:"_PQ([0-9]+)_"|'_PQ([0-9]+)_'|\$\$_PQ([0-9]+)_\$\$)"#).unwrap()
+    });
+    let mut matches = PLACEHOLDER.captures_iter(sql).peekable();
+    if matches.peek().is_none() {
+        return Cow::Borrowed(sql);
     }
-    sql
+    let mut restored = String::with_capacity(sql.len());
+    let mut end = 0;
+    for capture in matches {
+        let token = capture.get(0).unwrap();
+        let index = capture.iter().skip(1).flatten().next().unwrap().as_str();
+        let original = index
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| replacements.get(i))
+            .filter(|(placeholder, _)| placeholder == token.as_str())
+            .map_or(token.as_str(), |(_, text)| text.as_str());
+        restored.push_str(&sql[end..token.start()]);
+        restored.push_str(original);
+        end = token.end();
+    }
+    restored.push_str(&sql[end..]);
+    Cow::Owned(restored)
 }
 
 /// Replaces complete `ALTER DEFAULT PRIVILEGES ... ;` statements with
@@ -289,15 +335,21 @@ pub(super) fn protect_alter_default_privileges(
     sql: String,
     replacements: &mut Vec<(String, String)>,
 ) -> String {
-    use std::sync::LazyLock;
     static ADP_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?is)\bALTER\s+DEFAULT\s+PRIVILEGES\s+[^;]+;").unwrap());
 
     let mut result = String::with_capacity(sql.len());
     let mut last_end = 0;
+    let mut sequence = 0;
     for matched in ADP_RE.find_iter(&sql) {
         result.push_str(&sql[last_end..matched.start()]);
-        let placeholder = format!("__pgmold_adp_{}__", replacements.len());
+        let placeholder = loop {
+            let candidate = format!("__pgmold_adp_{sequence}__");
+            sequence += 1;
+            if !sql.contains(&candidate) {
+                break candidate;
+            }
+        };
         replacements.push((placeholder.clone(), matched.as_str().to_string()));
         result.push_str(&placeholder);
         last_end = matched.end();
@@ -316,6 +368,7 @@ pub(super) fn preprocess_sql(sql: &str) -> String {
     let sql = reorder_sequence_options(&sql);
 
     let (protected, mut replacements) = protect_quoted_content(&sql);
+    let quote_count = replacements.len();
     let protected = protect_alter_default_privileges(protected, &mut replacements);
 
     let strip_patterns = [
@@ -341,7 +394,13 @@ pub(super) fn preprocess_sql(sql: &str) -> String {
         processed = regex.replace_all(&processed, "").into_owned();
     }
 
-    restore_quoted_content(processed, &replacements)
+    for (placeholder, original) in &replacements[quote_count..] {
+        processed = processed.replace(placeholder.as_str(), original.as_str());
+    }
+    match restore_quoted_content(&processed, &replacements[..quote_count]) {
+        Cow::Borrowed(_) => processed,
+        Cow::Owned(restored) => restored,
+    }
 }
 
 #[cfg(test)]
@@ -628,6 +687,41 @@ $$;"
         let sql = r#"CREATE TABLE "alter table test" (id integer);"#;
         let result = preprocess_sql(sql);
         assert_eq!(result, sql);
+    }
+
+    #[test]
+    fn dollar_signs_in_identifiers_do_not_hide_grants() {
+        let sql = "CREATE TABLE items (id integer); \
+                   CREATE VIEW app$x$worker AS SELECT 1 AS id; \
+                   GRANT SELECT ON items TO load_old;";
+        let schema = super::super::parse_sql_string_with_strict(sql, true).unwrap();
+        let table = schema.tables.get("public.items").unwrap();
+        let grant = table
+            .grants
+            .iter()
+            .find(|g| g.grantee == "load_old")
+            .unwrap();
+        assert!(grant.privileges.contains(&crate::model::Privilege::Select));
+    }
+
+    #[test]
+    fn embedded_dollar_tags_do_not_start_quoted_runs() {
+        for identifier in [
+            "app$x$worker",
+            "app_$x$worker",
+            "app1$x$worker",
+            "café$x$worker",
+        ] {
+            let sql = format!("SELECT {identifier}; -- comment\nSELECT 1;");
+            assert_eq!(
+                strip_comments(&sql),
+                format!("SELECT {identifier}; \nSELECT 1;")
+            );
+            assert_eq!(
+                preprocess_sql(&sql),
+                format!("SELECT {identifier}; \nSELECT 1;")
+            );
+        }
     }
 
     #[test]

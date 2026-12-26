@@ -604,12 +604,19 @@ fn generate_op_sql(op: &MigrationOp) -> Vec<String> {
                 .unwrap_or_default();
 
             let grantee_sql = format_role_name(grantee);
+            let target_role_sql = format_role_name(target_role);
 
             if *revoke {
+                let grant_option = if *with_grant_option {
+                    "GRANT OPTION FOR "
+                } else {
+                    ""
+                };
                 vec![format!(
-                    "ALTER DEFAULT PRIVILEGES FOR ROLE {}{} REVOKE {} ON {} FROM {};",
-                    format_role_name(target_role),
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE {}{} REVOKE {}{} ON {} FROM {};",
+                    target_role_sql,
                     schema_clause,
+                    grant_option,
                     privs_sql,
                     object_type_sql,
                     grantee_sql
@@ -622,7 +629,7 @@ fn generate_op_sql(op: &MigrationOp) -> Vec<String> {
                 };
                 vec![format!(
                     "ALTER DEFAULT PRIVILEGES FOR ROLE {}{} GRANT {} ON {} TO {}{};",
-                    format_role_name(target_role),
+                    target_role_sql,
                     schema_clause,
                     privs_sql,
                     object_type_sql,
@@ -765,7 +772,7 @@ fn generate_op_sql(op: &MigrationOp) -> Vec<String> {
                 stmts.push(format!(
                     "ALTER VIEW {} OWNER TO {};",
                     quote_qualified(&view.version_schema, &view.name),
-                    format_role_name(owner)
+                    format_owner_name(owner)
                 ));
             }
             stmts
@@ -1316,17 +1323,19 @@ fn escape_string(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-/// Formats a role name for use in SQL statements (e.g., in GRANT or CREATE POLICY).
-///
-/// Role names are only quoted if they contain special characters.
-/// The "public" pseudo-role is a keyword meaning "all roles" and must be unquoted.
 fn format_role_name(role: &str) -> String {
-    // PUBLIC is a keyword, not a role name
+    match role {
+        "PUBLIC" | "public" => "public".into(),
+        "CURRENT_ROLE" | "current_role" | "current_user" | "session_user" => role.into(),
+        _ => quote_ident(crate::util::decode_role_name(role)),
+    }
+}
+
+fn format_owner_name(role: &str) -> String {
     if role.eq_ignore_ascii_case("public") {
         return "public".to_string();
     }
 
-    // Check if role name is a simple identifier (doesn't need quoting)
     let mut chars = role.chars();
     let is_simple_identifier = match chars.next() {
         None => false,
@@ -1826,7 +1835,7 @@ fn generate_alter_owner(
         "ALTER {} {} OWNER TO {};",
         object_type,
         full_name,
-        format_role_name(new_owner)
+        format_owner_name(new_owner)
     )
 }
 
@@ -3861,6 +3870,29 @@ mod tests {
     }
 
     #[test]
+    fn owner_formatting_preserves_existing_behavior() {
+        for (owner, expected) in [
+            ("Load_Old", "Load_Old"),
+            ("load_old", "load_old"),
+            ("PuBLiC", "public"),
+            ("my-role", "\"my-role\""),
+            ("a\"b", "\"a\"\"b\""),
+        ] {
+            let op = MigrationOp::AlterOwner {
+                object_kind: OwnerObjectKind::Table,
+                schema: "public".to_string(),
+                name: "items".to_string(),
+                args: None,
+                new_owner: owner.to_string(),
+            };
+            assert_eq!(
+                generate_sql(&[op])[0],
+                format!("ALTER TABLE \"public\".\"items\" OWNER TO {expected};")
+            );
+        }
+    }
+
+    #[test]
     fn alter_owner_view_generates_valid_sql() {
         let ops = vec![MigrationOp::AlterOwner {
             object_kind: OwnerObjectKind::View,
@@ -3986,7 +4018,39 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "GRANT SELECT, INSERT ON TABLE \"public\".\"users\" TO app_user;"
+            r#"GRANT SELECT, INSERT ON TABLE "public"."users" TO "app_user";"#
+        );
+    }
+
+    #[test]
+    fn grant_and_revoke_privileges_preserve_mixed_case_role() {
+        let ops = vec![
+            MigrationOp::GrantPrivileges {
+                object_kind: GrantObjectKind::Table,
+                schema: "public".to_string(),
+                name: "users".to_string(),
+                args: None,
+                grantee: "Admin".to_string(),
+                privileges: vec![Privilege::Select],
+                with_grant_option: false,
+            },
+            MigrationOp::RevokePrivileges {
+                object_kind: GrantObjectKind::Table,
+                schema: "public".to_string(),
+                name: "users".to_string(),
+                args: None,
+                grantee: "Admin".to_string(),
+                privileges: vec![Privilege::Select],
+                revoke_grant_option: true,
+            },
+        ];
+
+        assert_eq!(
+            generate_sql(&ops),
+            vec![
+                "GRANT SELECT ON TABLE \"public\".\"users\" TO \"Admin\";",
+                "REVOKE GRANT OPTION FOR SELECT ON TABLE \"public\".\"users\" FROM \"Admin\";",
+            ]
         );
     }
 
@@ -4008,7 +4072,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "GRANT SELECT ON TABLE \"public\".\"users\" TO admin_user WITH GRANT OPTION;"
+            r#"GRANT SELECT ON TABLE "public"."users" TO "admin_user" WITH GRANT OPTION;"#
         );
     }
 
@@ -4052,7 +4116,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "GRANT EXECUTE ON FUNCTION \"public\".\"calculate\"(integer, text) TO app_user;"
+            r#"GRANT EXECUTE ON FUNCTION "public"."calculate"(integer, text) TO "app_user";"#
         );
     }
 
@@ -4074,7 +4138,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "REVOKE DELETE ON TABLE \"public\".\"users\" FROM old_user;"
+            r#"REVOKE DELETE ON TABLE "public"."users" FROM "old_user";"#
         );
     }
 
@@ -4096,7 +4160,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "REVOKE GRANT OPTION FOR SELECT ON TABLE \"public\".\"user_view\" FROM viewer;"
+            r#"REVOKE GRANT OPTION FOR SELECT ON TABLE "public"."user_view" FROM "viewer";"#
         );
     }
 
@@ -4214,6 +4278,28 @@ mod tests {
     }
 
     #[test]
+    fn create_version_view_owner_uses_owner_formatting() {
+        use crate::model::{ColumnMapping, VersionView};
+        let view = VersionView {
+            name: "items".to_string(),
+            base_schema: "public".to_string(),
+            version_schema: "public_v0001".to_string(),
+            base_table: "items".to_string(),
+            column_mappings: vec![ColumnMapping {
+                virtual_name: "id".to_string(),
+                physical_name: "id".to_string(),
+            }],
+            security_invoker: false,
+            owner: Some("Load_Old".to_string()),
+        };
+        let sql = generate_sql(&[MigrationOp::CreateVersionView { view }]);
+        assert_eq!(
+            sql[1],
+            "ALTER VIEW \"public_v0001\".\"items\" OWNER TO Load_Old;"
+        );
+    }
+
+    #[test]
     fn create_version_view_with_security_invoker_generates_valid_sql() {
         use crate::model::{ColumnMapping, VersionView};
         let view = VersionView {
@@ -4294,10 +4380,29 @@ mod tests {
 
         let sql = generate_sql(&ops);
 
-        // Role names like "admin" should NOT be quoted (simple identifier)
         assert!(
-            sql.contains(&"ALTER DEFAULT PRIVILEGES FOR ROLE admin IN SCHEMA \"public\" GRANT SELECT, INSERT ON TABLES TO app_user;".to_string()),
+            sql.contains(&r#"ALTER DEFAULT PRIVILEGES FOR ROLE "admin" IN SCHEMA "public" GRANT SELECT, INSERT ON TABLES TO "app_user";"#.to_string()),
             "Should generate correct ALTER DEFAULT PRIVILEGES SQL. SQL: {sql:?}"
+        );
+    }
+
+    #[test]
+    fn alter_default_privileges_preserves_current_role_sentinel() {
+        use crate::model::DefaultPrivilegeObjectType;
+
+        let ops = vec![MigrationOp::AlterDefaultPrivileges {
+            target_role: "CURRENT_ROLE".to_string(),
+            schema: None,
+            object_type: DefaultPrivilegeObjectType::Tables,
+            grantee: "Admin".to_string(),
+            privileges: vec![Privilege::Select],
+            with_grant_option: false,
+            revoke: false,
+        }];
+
+        assert_eq!(
+            generate_sql(&ops),
+            vec!["ALTER DEFAULT PRIVILEGES FOR ROLE CURRENT_ROLE GRANT SELECT ON TABLES TO \"Admin\";"]
         );
     }
 
@@ -4317,9 +4422,8 @@ mod tests {
 
         let sql = generate_sql(&ops);
 
-        // Role names like "admin" should NOT be quoted (simple identifier)
         assert!(
-            sql.contains(&"ALTER DEFAULT PRIVILEGES FOR ROLE admin REVOKE EXECUTE ON FUNCTIONS FROM app_user;".to_string()),
+            sql.contains(&r#"ALTER DEFAULT PRIVILEGES FOR ROLE "admin" REVOKE EXECUTE ON FUNCTIONS FROM "app_user";"#.to_string()),
             "Should generate correct REVOKE SQL without IN SCHEMA. SQL: {sql:?}"
         );
     }
@@ -4340,9 +4444,8 @@ mod tests {
 
         let sql = generate_sql(&ops);
 
-        // Role names like "admin" should NOT be quoted (simple identifier)
         assert!(
-            sql.contains(&"ALTER DEFAULT PRIVILEGES FOR ROLE admin IN SCHEMA \"api\" GRANT USAGE ON SEQUENCES TO service_role WITH GRANT OPTION;".to_string()),
+            sql.contains(&r#"ALTER DEFAULT PRIVILEGES FOR ROLE "admin" IN SCHEMA "api" GRANT USAGE ON SEQUENCES TO "service_role" WITH GRANT OPTION;"#.to_string()),
             "Should generate SQL WITH GRANT OPTION. SQL: {sql:?}"
         );
     }
@@ -4363,9 +4466,8 @@ mod tests {
 
         let sql = generate_sql(&ops);
 
-        // Role names like "admin" and PUBLIC should NOT be quoted
         assert!(
-            sql.contains(&"ALTER DEFAULT PRIVILEGES FOR ROLE admin IN SCHEMA \"public\" GRANT USAGE ON TYPES TO public;".to_string()),
+            sql.contains(&r#"ALTER DEFAULT PRIVILEGES FOR ROLE "admin" IN SCHEMA "public" GRANT USAGE ON TYPES TO public;"#.to_string()),
             "Should not quote PUBLIC grantee. SQL: {sql:?}"
         );
     }
@@ -4399,11 +4501,11 @@ mod tests {
     }
 
     #[test]
-    fn alter_default_privileges_revoke_public_target_role_not_quoted() {
+    fn alter_default_privileges_revoke_named_public_target_role_quoted() {
         use crate::model::{DefaultPrivilegeObjectType, Privilege};
 
         let ops = vec![MigrationOp::AlterDefaultPrivileges {
-            target_role: "PUBLIC".to_string(),
+            target_role: "\0PUBLIC".to_string(),
             schema: None,
             object_type: DefaultPrivilegeObjectType::Functions,
             grantee: "service_role".to_string(),
@@ -4415,8 +4517,8 @@ mod tests {
         let sql = generate_sql(&ops);
 
         assert!(
-            sql[0].contains("FOR ROLE public REVOKE"),
-            "target_role 'PUBLIC' should be normalized to 'public' (unquoted). Got: {}",
+            sql[0].contains("FOR ROLE \"PUBLIC\" REVOKE"),
+            "named target_role 'PUBLIC' should be quoted. Got: {}",
             sql[0]
         );
     }
@@ -4450,7 +4552,7 @@ mod tests {
     }
 
     #[test]
-    fn create_policy_does_not_double_quote_role_names() {
+    fn create_policy_keeps_public_as_a_keyword() {
         use crate::model::{Policy, PolicyCommand};
 
         let ops = vec![MigrationOp::CreatePolicy(Policy {
@@ -4466,7 +4568,6 @@ mod tests {
 
         let sql = generate_sql(&ops);
         assert_eq!(sql.len(), 1);
-        // Role names should NOT be quoted - PostgreSQL expects unquoted role names
         assert!(
             sql[0].contains("TO public"),
             "Role name 'public' should NOT be quoted. Got: {}",
@@ -4480,46 +4581,52 @@ mod tests {
     }
 
     #[test]
-    fn create_policy_with_custom_role() {
-        use crate::model::{Policy, PolicyCommand};
-
-        let ops = vec![MigrationOp::CreatePolicy(Policy {
-            name: "user_policy".to_string(),
-            table_schema: "public".to_string(),
-            table: "users".to_string(),
-            command: PolicyCommand::Select,
-            roles: vec!["authenticated".to_string(), "service_role".to_string()],
-            using_expr: Some("auth.uid() = user_id".to_string()),
+    fn public_and_named_public_render_distinctly() {
+        let policy = Policy {
+            name: "p".into(),
+            table_schema: "public".into(),
+            table: "items".into(),
+            command: PolicyCommand::All,
+            roles: vec!["public".into(), "\0PUBLIC".into()],
+            using_expr: Some("true".into()),
             check_expr: None,
             comment: None,
-        })];
+        };
+        let sql = generate_create_policy(&policy);
+        assert!(sql.contains(r#"TO public, "PUBLIC""#));
 
-        let sql = generate_sql(&ops);
-        assert_eq!(sql.len(), 1);
-        // Role names should NOT be quoted
-        assert!(
-            sql[0].contains("TO authenticated, service_role"),
-            "Role names should NOT be quoted. Got: {}",
-            sql[0]
-        );
+        for grantee in ["PUBLIC", "\0PUBLIC"] {
+            let op = MigrationOp::GrantPrivileges {
+                object_kind: GrantObjectKind::Table,
+                schema: "public".into(),
+                name: "items".into(),
+                args: None,
+                grantee: grantee.into(),
+                privileges: vec![Privilege::Select],
+                with_grant_option: false,
+            };
+            let expected = if grantee == "PUBLIC" {
+                "TO public;"
+            } else {
+                "TO \"PUBLIC\";"
+            };
+            assert!(generate_sql(&[op])[0].ends_with(expected));
+        }
     }
 
     #[test]
     fn format_role_name_edge_cases() {
-        // PUBLIC variations (case-insensitive) - always unquoted lowercase
         assert_eq!(format_role_name("public"), "public");
         assert_eq!(format_role_name("PUBLIC"), "public");
-        assert_eq!(format_role_name("Public"), "public");
-        assert_eq!(format_role_name("PuBLiC"), "public");
+        assert_eq!(format_role_name("\0PUBLIC"), "\"PUBLIC\"");
+        assert_eq!(format_role_name("Public"), "\"Public\"");
+        assert_eq!(format_role_name("current_user"), "current_user");
+        assert_eq!(format_role_name("\0current_user"), "\"current_user\"");
 
-        // Simple identifiers - no quotes needed
-        assert_eq!(format_role_name("admin"), "admin");
-        assert_eq!(format_role_name("service_role"), "service_role");
-        assert_eq!(format_role_name("_internal"), "_internal");
-        assert_eq!(format_role_name("role123"), "role123");
-        assert_eq!(format_role_name("a"), "a");
-
-        // Names requiring quoting
+        assert_eq!(format_role_name("select"), "\"select\"");
+        assert_eq!(format_role_name("Admin"), "\"Admin\"");
+        assert_eq!(format_role_name("aDmin"), "\"aDmin\"");
+        assert_eq!(format_role_name("a\"b"), "\"a\"\"b\"");
         assert_eq!(format_role_name("my-role"), "\"my-role\""); // hyphen
         assert_eq!(format_role_name("my role"), "\"my role\""); // space
         assert_eq!(format_role_name("123role"), "\"123role\""); // starts with digit
@@ -4542,7 +4649,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "GRANT USAGE, CREATE ON SCHEMA \"auth\" TO app_user;"
+            r#"GRANT USAGE, CREATE ON SCHEMA "auth" TO "app_user";"#
         );
     }
 
@@ -4562,7 +4669,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "REVOKE USAGE, CREATE ON SCHEMA \"auth\" FROM app_user;"
+            r#"REVOKE USAGE, CREATE ON SCHEMA "auth" FROM "app_user";"#
         );
     }
 
@@ -4582,7 +4689,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "GRANT USAGE ON TYPE \"public\".\"user_role\" TO app_user;"
+            r#"GRANT USAGE ON TYPE "public"."user_role" TO "app_user";"#
         );
     }
 
@@ -4602,7 +4709,7 @@ mod tests {
         assert_eq!(sql.len(), 1);
         assert_eq!(
             sql[0],
-            "REVOKE USAGE ON DOMAIN \"public\".\"email\" FROM app_user;"
+            r#"REVOKE USAGE ON DOMAIN "public"."email" FROM "app_user";"#
         );
     }
 
