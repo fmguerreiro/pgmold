@@ -58,15 +58,14 @@ jobs:
         run: |
           echo "::add-mask::$POSTGRES_PASSWORD"
           docker run --detach --name "$CONTAINER_NAME" --platform linux/amd64 \
-            -e POSTGRES_PASSWORD -p 127.0.0.1::5432 \
+            -e POSTGRES_PASSWORD -p 127.0.0.1:55432:5432 \
             postgis/postgis:${{ matrix.postgres }}-3.5 -c max_connections=140
           for attempt in {1..60}; do
             if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
               docker exec "$CONTAINER_NAME" createdb -U postgres -T template0 pgmold_workload
               docker exec "$CONTAINER_NAME" psql -U postgres -Xv ON_ERROR_STOP=1 -d postgres \
                 -c "COMMENT ON DATABASE pgmold_workload IS 'pgmold disposable online workload'"
-              port="$(docker port "$CONTAINER_NAME" 5432/tcp | sed -n 's/.*://p')"
-              url="postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${port}/pgmold_workload"
+              url="postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:55432/pgmold_workload"
               echo "::add-mask::$url"
               echo "PGMOLD_DATABASE_URL=$url" >> "$GITHUB_ENV"
               exit 0
