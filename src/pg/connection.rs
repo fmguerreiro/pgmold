@@ -33,7 +33,7 @@ impl PgConnection {
             .options([("lock_timeout", format!("{timeout_ms}ms"))]);
         Self {
             pool: PgPoolOptions::new()
-                .max_connections(5)
+                .max_connections(1)
                 .connect_lazy_with(options),
         }
     }
