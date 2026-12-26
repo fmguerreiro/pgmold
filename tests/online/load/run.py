@@ -382,7 +382,7 @@ def local_database_url():
     dsn = os.environ["PGMOLD_DATABASE_URL"]
     url = urlsplit(dsn)
     endpoint = url.netloc.rsplit("@", 1)[-1]
-    require(url.scheme in {"postgres", "postgresql"} and not url.query and not url.fragment
+    require(dsn.startswith(("postgres://", "postgresql://")) and not url.query and not url.fragment
             and re.fullmatch(r"(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?", endpoint),
             "workload only accepts a single literal loopback database endpoint without query options")
     return dsn
