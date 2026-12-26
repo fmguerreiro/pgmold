@@ -83,21 +83,31 @@ jobs:
           name: pgmold-${{ matrix.target }}
           path: pgmold-${{ matrix.target }}.tar.gz
 
+  online-workload:
+    name: Large online workload
+    needs: build-linux
+    uses: ./.github/workflows/online-workload.yml
+    with:
+      use-release-artifact: true
+    permissions:
+      contents: read
+
   release:
     name: Create Release
-    needs: [build-linux, build-macos]
+    needs: [build-linux, build-macos, online-workload]
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: pgmold-*
           path: artifacts
           merge-multiple: true
 
       - name: Create checksums
         run: |
           cd artifacts
-          sha256sum *.tar.gz > checksums-sha256.txt
+          sha256sum -- *.tar.gz > checksums-sha256.txt
 
       - name: Upload to release
         uses: softprops/action-gh-release@v2

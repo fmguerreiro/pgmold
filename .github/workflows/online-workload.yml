@@ -1,0 +1,94 @@
+name: Online workload
+
+on:
+  pull_request:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      use-release-artifact:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  workload:
+    name: PostgreSQL ${{ matrix.postgres }} online workload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['15', '17']
+    env:
+      RUST_TOOLCHAIN: '1.98.0'
+      TIER: ${{ github.event_name == 'pull_request' && 'smoke' || github.event_name == 'schedule' && 'medium' || 'large' }}
+      CONTAINER_NAME: pgmold-online-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.postgres }}
+      POSTGRES_PASSWORD: online-workload-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        if: ${{ !inputs.use-release-artifact }}
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.use-release-artifact }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install workload dependency
+        run: python3 -m pip install asyncpg==0.31.0
+      - name: Build pgmold
+        if: ${{ !inputs.use-release-artifact }}
+        run: cargo build --locked --release
+      - uses: actions/download-artifact@v4
+        if: inputs.use-release-artifact
+        with:
+          name: pgmold-x86_64-unknown-linux-gnu
+          path: packaged
+      - name: Extract packaged pgmold
+        if: inputs.use-release-artifact
+        run: |
+          mkdir -p target/release
+          tar -xzf packaged/pgmold-x86_64-unknown-linux-gnu.tar.gz -C target/release pgmold
+      - name: Start disposable PostGIS cluster
+        run: |
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          docker run --detach --name "$CONTAINER_NAME" --platform linux/amd64 \
+            -e POSTGRES_PASSWORD -p 127.0.0.1::5432 \
+            postgis/postgis:${{ matrix.postgres }}-3.5 -c max_connections=140
+          for attempt in {1..60}; do
+            if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+              docker exec "$CONTAINER_NAME" createdb -U postgres -T template0 pgmold_workload
+              docker exec "$CONTAINER_NAME" psql -U postgres -Xv ON_ERROR_STOP=1 -d postgres \
+                -c "COMMENT ON DATABASE pgmold_workload IS 'pgmold disposable online workload'"
+              port="$(docker port "$CONTAINER_NAME" 5432/tcp | sed -n 's/.*://p')"
+              url="postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${port}/pgmold_workload"
+              echo "::add-mask::$url"
+              echo "PGMOLD_DATABASE_URL=$url" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL did not become ready after $attempt attempts" >&2
+          exit 1
+      - name: Run workload
+        run: |
+          mkdir -p online-workload-reports
+          python3 tests/online/load/run.py --tier "$TIER" \
+            --pgmold ./target/release/pgmold \
+            --output online-workload-reports/report.json \
+            --restart-command "docker restart $CONTAINER_NAME"
+      - name: Upload workload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: online-workload-${{ env.TIER }}-pg${{ matrix.postgres }}
+          path: online-workload-reports/*.json
+          if-no-files-found: warn
+      - name: Remove disposable cluster
+        if: always()
+        run: docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
