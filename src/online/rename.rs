@@ -1,4 +1,8 @@
 use anyhow::{bail, ensure, Context as _, Result};
+use sqlparser::{
+    dialect::PostgreSqlDialect,
+    tokenizer::{Token, Tokenizer},
+};
 use sqlx::Row;
 
 use super::{q, qi, Context, Plan};
@@ -193,13 +197,76 @@ pub(super) async fn views(
 
 // PostgreSQL does not track references in string-bodied functions.
 pub(super) async fn check_functions(db: &mut super::Session, names: &[&str]) -> Result<()> {
-    let function: Option<String> = sqlx::query_scalar("SELECT pg_catalog.format('%I.%I', n.nspname, p.proname) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND p.prokind IN ('f', 'p') AND EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) name WHERE pg_catalog.strpos(pg_catalog.lower(p.prosrc), pg_catalog.lower(name)) > 0) LIMIT 1")
-        .bind(names).fetch_optional(db).await?;
-    ensure!(
-        function.is_none(),
-        "function {} may contain unresolved references; update or remove it separately",
-        function.unwrap_or_default()
-    );
+    let names: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let candidates: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT pg_catalog.format('%I.%I', n.nspname, p.proname), p.prosrc,
+                reference.folded OR l.lanname NOT IN ('sql', 'plpgsql')
+         FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+         CROSS JOIN LATERAL (
+             SELECT bool_or(literal) AS literal,
+                    COALESCE(bool_or(pg_catalog.strpos(pg_catalog.lower(p.prosrc COLLATE pg_catalog.\"default\"),
+                                pg_catalog.lower(name COLLATE pg_catalog.\"default\")) > 0)
+                        FILTER (WHERE NOT literal AND octet_length(name) <> length(name)), false) AS folded
+             FROM pg_catalog.unnest($1::text[]) name
+             CROSS JOIN LATERAL (
+                 SELECT pg_catalog.strpos(pg_catalog.lower(p.prosrc COLLATE pg_catalog.\"C\"), name) > 0 AS literal
+             ) matching
+         ) reference
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND p.prokind IN ('f', 'p')
+           AND (reference.literal OR reference.folded)",
+    )
+    .bind(&names)
+    .fetch_all(db)
+    .await?;
+    for (function, body, may_reference_without_sql_tokens) in candidates {
+        let possible_reference = may_reference_without_sql_tokens
+            || Tokenizer::new(&PostgreSqlDialect {}, &body)
+                .tokenize()
+                .map_or(true, |mut tokens| {
+                    tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
+                    // SQL assembled from string fragments can be passed to another routine.
+                    tokens.windows(3).any(|tokens| {
+                        matches!(
+                            tokens,
+                            [
+                                Token::SingleQuotedString(_),
+                                Token::StringConcat,
+                                Token::SingleQuotedString(_)
+                            ]
+                        )
+                    }) || tokens.into_iter().any(|token| match token {
+                        Token::Word(word) => {
+                            [
+                                "execute",
+                                "concat",
+                                "concat_ws",
+                                "format",
+                                "query_to_xml",
+                                "query_to_xmlschema",
+                                "query_to_xml_and_xmlschema",
+                                "dblink",
+                                "dblink_exec",
+                                "dblink_open",
+                                "dblink_send_query",
+                            ]
+                            .iter()
+                            .any(|executor| word.value.eq_ignore_ascii_case(executor))
+                                || names
+                                    .iter()
+                                    .any(|name| word.value.eq_ignore_ascii_case(name))
+                        }
+                        token => {
+                            let text = token.to_string().to_ascii_lowercase();
+                            names.iter().any(|name| text.contains(name))
+                        }
+                    })
+                });
+        ensure!(
+            !possible_reference,
+            "function {function} may contain unresolved references; update or remove it separately"
+        );
+    }
     Ok(())
 }
 

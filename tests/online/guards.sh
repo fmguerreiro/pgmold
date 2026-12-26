@@ -128,11 +128,64 @@ SQL
 assert_rejected 'trigger.*guard_trigger|guard_trigger.*trigger' "$work/rename.sql" "${rename[@]}"
 sql -c 'DROP TRIGGER guard_trigger ON public.guard_items; DROP FUNCTION public.guard_trigger_fn()' >/dev/null
 
+cat >"$work/unicode-base.sql" <<SQL
+CREATE TABLE public."Äudit" (id integer PRIMARY KEY);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public."Äudit" TO "$role";
+SQL
+cat >"$work/unicode-target.sql" <<SQL
+CREATE TABLE public.final_items (id integer PRIMARY KEY);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.final_items TO "$role";
+SQL
+sql -f "$work/unicode-base.sql" >/dev/null
+cat >"$work/unicode-function.sql" <<'SQL'
+CREATE FUNCTION public.read_unicode() RETURNS integer LANGUAGE sql AS $$ SELECT id FROM "Äudit" LIMIT 1 $$;
+SQL
+sql -f "$work/unicode-function.sql" >/dev/null
+cat "$work/base.sql" "$work/unicode-target.sql" "$work/unicode-function.sql" >"$work/unicode-plan.sql"
+assert_rejected 'function.*read_unicode' "$work/unicode-plan.sql" --rename 'public."Äudit":final_items' --role "$role"
+sql -c 'DROP FUNCTION public.read_unicode()' >/dev/null
+cat >"$work/unicode-standalone.sql" <<'SQL'
+CREATE FUNCTION public.unicode_standalone("Äudit" integer) RETURNS integer LANGUAGE sql AS $$ SELECT "Äudit" $$;
+SQL
+sql -f "$work/unicode-standalone.sql" >/dev/null
+cat "$work/base.sql" "$work/unicode-target.sql" "$work/unicode-standalone.sql" >"$work/unicode-plan.sql"
+assert_rejected 'function.*unicode_standalone' "$work/unicode-plan.sql" --rename 'public."Äudit":final_items' --role "$role"
+sql -c 'DROP FUNCTION public.unicode_standalone(integer)' >/dev/null
+cat >"$work/unicode-execute.sql" <<'SQL'
+CREATE FUNCTION public.unicode_execute() RETURNS integer LANGUAGE plpgsql AS $body$
+DECLARE result integer;
+BEGIN
+    EXECUTE format('SELECT id FROM %I LIMIT 1', 'Äudit') INTO result;
+    RETURN result;
+END
+$body$;
+SQL
+sql -f "$work/unicode-execute.sql" >/dev/null
+cat "$work/base.sql" "$work/unicode-target.sql" "$work/unicode-execute.sql" >"$work/unicode-plan.sql"
+assert_rejected 'function.*unicode_execute' "$work/unicode-plan.sql" --rename 'public."Äudit":final_items' --role "$role"
+sql -c 'DROP FUNCTION public.unicode_execute()' >/dev/null
+cat >"$work/unicode-unrelated.sql" <<'SQL'
+CREATE FUNCTION public.unrelated_unicode("v_Äudit" integer) RETURNS integer LANGUAGE sql AS $$
+    SELECT "v_Äudit" -- "Äudit" is not referenced here
+$$;
+SQL
+sql -f "$work/unicode-unrelated.sql" >/dev/null
+cat "$work/base.sql" "$work/unicode-target.sql" "$work/unicode-unrelated.sql" >"$work/unicode-plan.sql"
+preview "$work/unicode-plan.sql" --rename 'public."Äudit":final_items' --role "$role" >/dev/null
+sql -c 'DROP FUNCTION public.unrelated_unicode(integer); DROP TABLE public."Äudit"' >/dev/null
+
 cat >"$work/convert.sql" <<SQL
 CREATE TABLE public.guard_items (id integer PRIMARY KEY, old_value uuid);
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.guard_items TO "$role";
 SQL
 convert=(--role "$role" --forward '$value::uuid' --reverse-expression '$value::text')
+cat >"$work/unrelated-function.sql" <<'SQL'
+CREATE FUNCTION public.read_unrelated(v_old_value text) RETURNS text LANGUAGE sql AS $$ SELECT lower(v_old_value) $$;
+SQL
+sql -f "$work/unrelated-function.sql"
+cat "$work/convert.sql" "$work/unrelated-function.sql" >"$work/convert-unrelated.sql"
+preview "$work/convert-unrelated.sql" "${convert[@]}" > /dev/null
+sql -c 'DROP FUNCTION public.read_unrelated(text)'
 cat >"$work/function.sql" <<'SQL'
 CREATE FUNCTION public.read_old() RETURNS text LANGUAGE sql AS $$ SELECT lower(old_value) FROM public.guard_items LIMIT 1 $$;
 SQL
@@ -140,6 +193,49 @@ sql -f "$work/function.sql"
 cat "$work/convert.sql" "$work/function.sql" >"$work/convert-function.sql"
 assert_rejected 'function.*read_old' "$work/convert-function.sql" "${convert[@]}"
 sql -c 'DROP FUNCTION public.read_old()'
+cat >"$work/dynamic-function.sql" <<'SQL'
+CREATE FUNCTION public.read_dynamic() RETURNS text LANGUAGE plpgsql AS $body$
+DECLARE
+    v_old_value text := 'old_' || 'value';
+    v_guard_items text := 'guard_' || 'items';
+BEGIN
+    RETURN query_to_xml(format('SELECT %I::text FROM public.%I LIMIT 1',
+        v_old_value, v_guard_items), false, false, '')::text;
+END
+$body$;
+SQL
+sql -f "$work/dynamic-function.sql"
+cat "$work/convert.sql" "$work/dynamic-function.sql" >"$work/convert-dynamic.sql"
+assert_rejected 'function.*read_dynamic' "$work/convert-dynamic.sql" "${convert[@]}"
+sql -c 'DROP FUNCTION public.read_dynamic()'
+cat >"$work/function-helper.sql" <<'SQL'
+CREATE FUNCTION public.run_guard_sql(q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE result text;
+BEGIN EXECUTE q INTO result; RETURN result; END
+$$;
+SQL
+sql -f "$work/function-helper.sql"
+assert_indirect_function_rejected() {
+    cat >"$work/indirect-function.sql" <<SQL
+CREATE FUNCTION public.read_indirect() RETURNS text LANGUAGE plpgsql AS \$\$
+DECLARE v_old_value text := $1;
+        v_guard_items text := $2;
+BEGIN
+    RETURN public.run_guard_sql('SELECT ' || quote_ident(v_old_value)
+        || ' FROM public.' || quote_ident(v_guard_items) || ' LIMIT 1');
+END
+\$\$;
+SQL
+    sql -f "$work/indirect-function.sql"
+    cat "$work/convert.sql" "$work/function-helper.sql" "$work/indirect-function.sql" >"$work/convert-indirect.sql"
+    assert_rejected 'function.*read_indirect' "$work/convert-indirect.sql" "${convert[@]}"
+    sql -c 'DROP FUNCTION public.read_indirect()'
+}
+assert_indirect_function_rejected "'old_' || 'value'" "'guard_' || 'items'"
+assert_indirect_function_rejected "concat('old_', 'value')" "concat('guard_', 'items')"
+assert_indirect_function_rejected "concat_ws('', 'old_', 'value')" "concat_ws('', 'guard_', 'items')"
+assert_indirect_function_rejected "format('%s%s', 'old_', 'value')" "format('%s%s', 'guard_', 'items')"
+sql -c 'DROP FUNCTION public.run_guard_sql(text)'
 sql -c 'ALTER TABLE public.guard_items ALTER COLUMN old_value SET NOT NULL; CREATE UNIQUE INDEX guard_identity ON public.guard_items(old_value); ALTER TABLE public.guard_items REPLICA IDENTITY USING INDEX guard_identity'
 sed 's/old_value uuid/old_value uuid NOT NULL/' "$work/convert.sql" >"$work/identity.sql"
 echo 'CREATE UNIQUE INDEX guard_identity ON public.guard_items(old_value);' >>"$work/identity.sql"

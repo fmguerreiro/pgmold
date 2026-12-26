@@ -25,7 +25,11 @@ impl State {
             self.check_roles(db).await?;
         }
         self.phase = phase.into();
-        self.catalog = self.snapshot(db).await?;
+        if self.active() {
+            self.catalog = self.snapshot(db).await?;
+        } else {
+            self.catalog.clear();
+        }
         self.save(db).await
     }
 
@@ -56,7 +60,9 @@ impl State {
         let batch = self.plan.batch.as_deref().context("missing batch SQL")?;
         loop {
             let mut tx = db.begin().await?;
+            // A generic plan cannot use the primary key cursor as an index bound.
             let (count, last_key): (i64, Option<String>) = sqlx::query_as(batch)
+                .persistent(false)
                 .bind(&self.last_key)
                 .fetch_one(&mut *tx)
                 .await
