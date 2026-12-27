@@ -16,7 +16,6 @@ pub async fn introspect_schema(
     macro_rules! catalog_queries {
         ($($query:expr),+ $(,)?) => {
             if connection.pool().options().get_max_connections() == 1 {
-                // Start each pool acquire after the preceding query has finished.
                 ($($query.await?,)+)
             } else {
                 tokio::try_join!($($query),+)?

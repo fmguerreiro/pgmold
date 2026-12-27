@@ -18,13 +18,24 @@ async fn statements(db: &mut Session, sql: &[String]) -> Result<()> {
 
 impl State {
     async fn wait_for_table_maintenance(&self, db: &mut Session) -> Result<()> {
-        // Wait for VACUUM without queuing an exclusive lock ahead of application traffic.
-        sqlx::query(&format!(
-            "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE",
-            super::q(&self.plan.schema, &self.plan.table)
-        ))
-        .execute(db)
+        // An owner can run DDL even after revoking the privileges required by LOCK.
+        let can_lock: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege($1::bigint::oid,
+                CASE WHEN current_setting('server_version_num')::int >= 170000
+                THEN 'MAINTAIN, UPDATE, DELETE, TRUNCATE' ELSE 'UPDATE, DELETE, TRUNCATE' END)",
+        )
+        .bind(self.table_oid)
+        .fetch_one(&mut *db)
         .await?;
+        if can_lock {
+            // Wait for VACUUM without queuing an exclusive lock ahead of application traffic.
+            sqlx::query(&format!(
+                "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE",
+                super::q(&self.plan.schema, &self.plan.table)
+            ))
+            .execute(db)
+            .await?;
+        }
         Ok(())
     }
 
@@ -158,26 +169,30 @@ impl State {
 
     async fn finish(&mut self, db: &mut Session, next: &str) -> Result<()> {
         let mut tx = db.begin().await?;
-        let sql = match next {
-            "completed" => &self.plan.complete,
-            "rolled_back" => &self.plan.rollback,
-            "cleaned" => &self.plan.cleanup,
+        let (sql, changes_table) = match next {
+            "completed" => (&self.plan.complete, self.plan.kind != "index"),
+            "rolled_back" => (
+                &self.plan.rollback,
+                matches!(
+                    self.plan.kind.as_str(),
+                    "constraint" | "convert" | "required"
+                ),
+            ),
+            "cleaned" => (&self.plan.cleanup, false),
             _ => unreachable!(),
         };
-        if next != "completed" {
-            // Wait for maintenance on migration state before taking application table locks.
-            state::mark_activity(&mut tx, false).await?;
-        }
-        let changes_table = match next {
-            "completed" => self.plan.kind != "index",
-            "rolled_back" => matches!(
-                self.plan.kind.as_str(),
-                "constraint" | "convert" | "required"
-            ),
-            _ => false,
-        };
         if changes_table && !sql.is_empty() {
+            if next == "rolled_back" {
+                // Wait for state-table maintenance before locking the application table.
+                sqlx::query("LOCK TABLE ONLY _pgmold.migration IN SHARE UPDATE EXCLUSIVE MODE")
+                    .execute(&mut *tx)
+                    .await?;
+            }
             self.wait_for_table_maintenance(&mut tx).await?;
+            self.check_catalog(&mut tx).await?;
+        }
+        if next != "completed" {
+            state::mark_activity(&mut tx, false).await?;
         }
         statements(&mut tx, sql).await?;
         self.checkpoint(&mut tx, next).await?;
