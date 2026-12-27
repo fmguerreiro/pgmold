@@ -17,6 +17,17 @@ async fn statements(db: &mut Session, sql: &[String]) -> Result<()> {
 }
 
 impl State {
+    async fn wait_for_table_maintenance(&self, db: &mut Session) -> Result<()> {
+        // Wait for VACUUM without queuing an exclusive lock ahead of application traffic.
+        sqlx::query(&format!(
+            "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE",
+            super::q(&self.plan.schema, &self.plan.table)
+        ))
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     async fn checkpoint(&mut self, db: &mut Session, phase: &str) -> Result<()> {
         if matches!(phase, "ready" | "completed") {
             self.check_roles(db).await?;
@@ -38,6 +49,9 @@ impl State {
             .bind(super::q(&self.plan.schema, &self.plan.table))
             .fetch_one(&mut *tx)
             .await?;
+        if !self.plan.install.is_empty() {
+            self.wait_for_table_maintenance(&mut tx).await?;
+        }
         statements(&mut tx, &self.plan.install).await?;
         let phase = if self.plan.batch.is_some() {
             "copying"
@@ -153,6 +167,17 @@ impl State {
         if next != "completed" {
             // Wait for maintenance on migration state before taking application table locks.
             state::mark_activity(&mut tx, false).await?;
+        }
+        let changes_table = match next {
+            "completed" => self.plan.kind != "index",
+            "rolled_back" => matches!(
+                self.plan.kind.as_str(),
+                "constraint" | "convert" | "required"
+            ),
+            _ => false,
+        };
+        if changes_table && !sql.is_empty() {
+            self.wait_for_table_maintenance(&mut tx).await?;
         }
         statements(&mut tx, sql).await?;
         self.checkpoint(&mut tx, next).await?;

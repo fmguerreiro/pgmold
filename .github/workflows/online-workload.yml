@@ -18,16 +18,17 @@ permissions:
 
 jobs:
   workload:
-    name: PostgreSQL ${{ matrix.postgres }} medium workload
+    name: PostgreSQL ${{ matrix.postgres }} ${{ matrix.tier }} workload
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         postgres: ['15', '17']
+        tier: [smoke, medium, large]
     env:
       RUST_TOOLCHAIN: '1.98.0'
-      TIER: medium
+      TIER: ${{ matrix.tier }}
       CONTAINER_NAME: pgmold-online-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.postgres }}
       POSTGRES_PASSWORD: online-workload-only
     steps:
