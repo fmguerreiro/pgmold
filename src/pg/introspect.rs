@@ -8,14 +8,21 @@ use sqlparser::parser::Parser;
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Queries run concurrently via try_join! — requires a connection pool
-/// with enough capacity (default max_connections=5 handles the concurrency
-/// since sqlx queues excess acquires).
 pub async fn introspect_schema(
     connection: &PgConnection,
     target_schemas: &[String],
     include_extension_objects: bool,
 ) -> Result<Schema> {
+    macro_rules! catalog_queries {
+        ($($query:expr),+ $(,)?) => {
+            if connection.pool().options().get_max_connections() == 1 {
+                ($($query.await?,)+)
+            } else {
+                tokio::try_join!($($query),+)?
+            }
+        };
+    }
+
     let (
         schemas,
         extensions,
@@ -51,7 +58,7 @@ pub async fn introspect_schema(
         default_privileges,
         table_constraint_comments,
         domain_constraint_comments,
-    ) = tokio::try_join!(
+    ) = catalog_queries!(
         introspect_schemas(connection, target_schemas),
         introspect_extensions(connection),
         introspect_servers(connection),
@@ -86,7 +93,7 @@ pub async fn introspect_schema(
         introspect_default_privileges(connection, target_schemas),
         introspect_table_constraint_comments(connection, target_schemas),
         introspect_domain_constraint_comments(connection, target_schemas),
-    )?;
+    );
 
     let mut schema = Schema::new();
     schema.schemas = schemas;
