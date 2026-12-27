@@ -25,7 +25,14 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn new(plan: Plan, options: Options, key: String, source: String, target: String) -> Self {
+    pub fn new(
+        plan: Plan,
+        table_oid: i64,
+        options: Options,
+        key: String,
+        source: String,
+        target: String,
+    ) -> Self {
         Self {
             plan,
             options,
@@ -38,7 +45,7 @@ impl State {
             last_key: None,
             cursor: 0,
             catalog: String::new(),
-            table_oid: 0,
+            table_oid,
         }
     }
 

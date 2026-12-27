@@ -41,7 +41,7 @@ wait_failed_worker() {
 }
 block_table() {
     PGAPPNAME=pgmold_ddl_blocker psql "$PGMOLD_DATABASE_URL" -X -qAt -v ON_ERROR_STOP=1 \
-        -c "BEGIN; LOCK TABLE public.ddl_items IN $1 MODE; SELECT pg_sleep(120)" >"$work/blocker.out" 2>"$work/blocker.err" &
+        -c "BEGIN; LOCK TABLE ${2:-public.ddl_items} IN $1 MODE; SELECT pg_sleep(120)" >"$work/blocker.out" 2>"$work/blocker.err" &
     blocker_pid=$!
     await_sql "SELECT count(*) FROM pg_stat_activity WHERE application_name='pgmold_ddl_blocker' AND wait_event='PgSleep'" 1
 }
@@ -49,6 +49,12 @@ unblock_table() {
     sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='pgmold_ddl_blocker'" >/dev/null
     wait "$blocker_pid" 2>/dev/null || :
     blocker_pid=
+}
+write_during_maintenance() {
+    await_sql "SELECT count(*) FROM pg_locks WHERE relation='public.ddl_items'::regclass AND NOT granted" 1
+    assert_sql "SET statement_timeout='1000ms'; UPDATE public.ddl_items SET value=value WHERE id=1 RETURNING id" 1
+    unblock_table
+    wait_worker
 }
 status() { "$PGMOLD_BIN" online status --json; }
 action() { "$PGMOLD_BIN" online "$1" --json --id "$2" "${@:3}"; }
@@ -208,16 +214,44 @@ unblock_table
 assert_sql "SELECT count(*) FROM pg_constraint WHERE conrelid='public.ddl_items'::regclass AND conname IN ('existing_positive','value_positive','item_parent')" 3
 preview "$work/not-null.sql" >"$work/not-null-preview.json"
 jq -e '.kind == "constraint" and (.install | any(contains("NOT VALID"))) and (.validate | length > 0)' "$work/not-null-preview.json" >/dev/null || fail 'not-null preview lacks staged validation'
-start "$work/not-null.sql" >"$work/not-null-start.json"
-id=$(jq -er '.id' "$work/not-null-start.json")
+block_table 'SHARE UPDATE EXCLUSIVE' _pgmold.migration
+start_bg start "$work/not-null.sql"
+await_sql "SELECT count(*) FROM pg_locks WHERE relation='_pgmold.migration'::regclass AND mode='ShareUpdateExclusiveLock' AND NOT granted" 1
+sql -c 'ALTER TABLE public.ddl_items RENAME TO ddl_items_original;
+    CREATE TABLE public.ddl_items (LIKE public.ddl_items_original INCLUDING ALL)' >/dev/null
+unblock_table
+wait_failed_worker
+grep -Fq 'unexpected catalog change' "$work/worker.out" "$work/worker.err" || fail 'start did not reject the replacement table'
+assert_sql "SELECT count(*) FROM pg_constraint WHERE conrelid='public.ddl_items'::regclass AND conname LIKE 'pgmold_v_%'" 0
+sql -c 'DROP TABLE public.ddl_items; ALTER TABLE public.ddl_items_original RENAME TO ddl_items' >/dev/null
+block_table 'SHARE UPDATE EXCLUSIVE'
+start_bg "$PGMOLD_BIN" online start --json -s "sql:$work/not-null.sql" --lock-timeout-ms 15000
+write_during_maintenance
+id=$(jq -er '.id' "$work/worker.out")
 assert_sql "SELECT count(*) FROM pg_constraint WHERE conrelid='public.ddl_items'::regclass AND contype='c' AND convalidated" 3
+block_table 'SHARE UPDATE EXCLUSIVE' _pgmold.migration
+start_bg "$PGMOLD_BIN" online rollback --json --id "$id" --drained
+await_sql "SELECT count(*) FROM pg_locks WHERE relation='_pgmold.migration'::regclass AND mode='ShareUpdateExclusiveLock' AND NOT granted" 1
+assert_sql "SET statement_timeout='1000ms'; SELECT id FROM public.ddl_items WHERE id=1" 1
+temporary_check=$(sql -c "SELECT quote_ident(conname) FROM pg_constraint WHERE conrelid='public.ddl_items'::regclass AND conname LIKE 'pgmold_v_%'")
+sql -c "ALTER TABLE public.ddl_items RENAME TO ddl_items_original;
+    CREATE TABLE public.ddl_items (value integer CONSTRAINT $temporary_check CHECK (value IS NOT NULL))" >/dev/null
+unblock_table
+wait_failed_worker
+grep -Fq 'unexpected catalog change' "$work/worker.out" "$work/worker.err" || fail 'rollback did not reject the replacement table'
+assert_sql "SELECT count(*) FROM pg_constraint WHERE conrelid='public.ddl_items'::regclass" 1
+jq -e '.phase == "ready"' <<<"$(status)" >/dev/null
+sql -c 'DROP TABLE public.ddl_items; ALTER TABLE public.ddl_items_original RENAME TO ddl_items' >/dev/null
 action rollback "$id" --drained >"$work/rollback.json"
 empty_plan "$work/constraints.sql"
 start "$work/not-null.sql" >"$work/not-null-retry.json"
 id=$(jq -er '.id' "$work/not-null-retry.json")
 PGOPTIONS='-c client_min_messages=debug1' sql -c "BEGIN; ALTER TABLE public.ddl_items ALTER COLUMN value SET NOT NULL; ROLLBACK" 2>"$work/scan.log"
 grep -Eqi 'proven.*not null|not null.*proven|constraints on column.*sufficient' "$work/scan.log" || { cat "$work/scan.log"; fail 'validated check did not prove NOT NULL'; }
-finish "$id"
+block_table 'SHARE UPDATE EXCLUSIVE'
+start_bg "$PGMOLD_BIN" online complete --json --id "$id" --drained
+write_during_maintenance
+action cleanup "$id" --drained >"$work/cleanup.json"
 assert_sql "SELECT count(*) FROM pg_constraint WHERE conrelid='public.ddl_items'::regclass AND conname IN ('existing_positive','value_positive','item_parent')" 3
 assert_sql "SELECT count(*) FROM pg_constraint WHERE conrelid='public.ddl_items'::regclass AND contype='c'" 2
 assert_sql "SELECT attnotnull FROM pg_attribute WHERE attrelid='public.ddl_items'::regclass AND attname='value'" t

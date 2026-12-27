@@ -11,7 +11,7 @@ use crate::filter::{filter_by_target_schemas, Filter};
 use crate::pg::connection::PgConnection;
 use crate::plan::{compute_migration_plan, MigrationPlan, PlanOptions};
 use crate::provider::load_schema_from_sources;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -84,7 +84,7 @@ fn lit(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-async fn classify(ctx: &mut Context<'_>) -> Result<Plan> {
+async fn classify(ctx: &mut Context<'_>) -> Result<(Plan, i64)> {
     use MigrationOp::*;
     let ops = &ctx.migration.ops;
     let opts = ctx.options;
@@ -133,12 +133,15 @@ async fn classify(ctx: &mut Context<'_>) -> Result<Plan> {
     } else {
         bail!("unsupported online operations; split the migration or specify an explicit rename: {ops:?}")
     };
-    let ordinary: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_class c WHERE c.oid=to_regclass($1) AND c.relkind='r' AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid))")
-        .bind(q(&plan.schema,&plan.table)).fetch_one(&mut *ctx.db).await?;
-    ensure!(
-        ordinary,
-        "online changes require an ordinary, non-inherited, unpartitioned table"
-    );
+    let table_oid: i64 = sqlx::query_scalar(
+        "SELECT c.oid::bigint FROM pg_class c
+         WHERE c.oid=to_regclass($1) AND c.relkind='r'
+           AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid)",
+    )
+    .bind(q(&plan.schema, &plan.table))
+    .fetch_optional(&mut *ctx.db)
+    .await?
+    .context("online changes require an ordinary, non-inherited, unpartitioned table")?;
     if rename || copy {
         plan.search_path = Some(format!(
             "pg_catalog, {}, {}, pg_temp",
@@ -150,7 +153,7 @@ async fn classify(ctx: &mut Context<'_>) -> Result<Plan> {
             qi(&plan.schema)
         ));
     }
-    Ok(plan)
+    Ok((plan, table_oid))
 }
 
 fn identity(
@@ -188,7 +191,7 @@ impl Request<'_> {
         let target = migration.target_schema.fingerprint();
         let key = identity(&target, self.schemas, &self.renames, &self.options)?;
         let version = format!("pgmold_v_{}", &key[..16]);
-        let plan = classify(&mut Context {
+        let (plan, table_oid) = classify(&mut Context {
             migration: &migration,
             options: &self.options,
             db,
@@ -197,6 +200,7 @@ impl Request<'_> {
         .await?;
         Ok(State::new(
             plan,
+            table_oid,
             self.options,
             key,
             migration.current_schema.fingerprint(),

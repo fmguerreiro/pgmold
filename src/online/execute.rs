@@ -17,10 +17,29 @@ async fn statements(db: &mut Session, sql: &[String]) -> Result<()> {
 }
 
 impl State {
-    async fn checkpoint(&mut self, db: &mut Session, phase: &str) -> Result<()> {
-        if self.phase.is_empty() || matches!(phase, "cleaned" | "rolled_back") {
-            state::mark_activity(db, self.phase.is_empty()).await?;
+    async fn wait_for_table_maintenance(&self, db: &mut Session) -> Result<bool> {
+        // An owner can run DDL even after revoking the privileges required by LOCK.
+        let can_lock: bool = sqlx::query_scalar(
+            "SELECT COALESCE(has_table_privilege($1::bigint::oid,
+                CASE WHEN current_setting('server_version_num')::int >= 170000
+                THEN 'MAINTAIN, UPDATE, DELETE, TRUNCATE' ELSE 'UPDATE, DELETE, TRUNCATE' END), false)",
+        )
+        .bind(self.table_oid)
+        .fetch_one(&mut *db)
+        .await?;
+        if can_lock {
+            // Wait for VACUUM without queuing an exclusive lock ahead of application traffic.
+            sqlx::query(&format!(
+                "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE",
+                super::q(&self.plan.schema, &self.plan.table)
+            ))
+            .execute(db)
+            .await?;
         }
+        Ok(can_lock)
+    }
+
+    async fn checkpoint(&mut self, db: &mut Session, phase: &str) -> Result<()> {
         if matches!(phase, "ready" | "completed") {
             self.check_roles(db).await?;
         }
@@ -36,10 +55,11 @@ impl State {
     pub async fn install(&mut self, db: &mut Session) -> Result<()> {
         let mut tx = db.begin().await?;
         self.id = state::initialize(&mut tx).await?;
-        self.table_oid = sqlx::query_scalar("SELECT $1::regclass::oid::bigint")
-            .bind(super::q(&self.plan.schema, &self.plan.table))
-            .fetch_one(&mut *tx)
-            .await?;
+        state::mark_activity(&mut tx, true).await?;
+        if !self.plan.install.is_empty() {
+            self.wait_for_table_maintenance(&mut tx).await?;
+        }
+        self.check_table_identity(&mut tx).await?;
         statements(&mut tx, &self.plan.install).await?;
         let phase = if self.plan.batch.is_some() {
             "copying"
@@ -51,6 +71,7 @@ impl State {
             statements(&mut tx, &self.plan.expose).await?;
             "ready"
         };
+        self.check_table_identity(&mut tx).await?;
         self.checkpoint(&mut tx, phase).await?;
         tx.commit().await?;
         Ok(())
@@ -146,13 +167,51 @@ impl State {
 
     async fn finish(&mut self, db: &mut Session, next: &str) -> Result<()> {
         let mut tx = db.begin().await?;
-        let sql = match next {
-            "completed" => &self.plan.complete,
-            "rolled_back" => &self.plan.rollback,
-            "cleaned" => &self.plan.cleanup,
+        let (sql, changes_table) = match next {
+            "completed" => (&self.plan.complete, self.plan.kind != "index"),
+            "rolled_back" => (
+                &self.plan.rollback,
+                matches!(
+                    self.plan.kind.as_str(),
+                    "constraint" | "convert" | "required"
+                ),
+            ),
+            "cleaned" => (&self.plan.cleanup, false),
             _ => unreachable!(),
         };
+        if next != "completed" && !sql.is_empty() {
+            // Acquire the state-table lock without changing the catalog fingerprint.
+            state::mark_activity(&mut tx, true).await?;
+        }
+        let changes_table = changes_table && !sql.is_empty();
+        let prelocked = changes_table && self.wait_for_table_maintenance(&mut tx).await?;
+        if !sql.is_empty() {
+            self.check_catalog(&mut tx).await?;
+        }
         statements(&mut tx, sql).await?;
+        if changes_table && !prelocked {
+            if self.plan.kind == "rename" {
+                // The rename must hold an exclusive lock on the original table.
+                let locked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                        WHERE pid=pg_backend_pid() AND relation=$1::bigint::oid
+                          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                          AND mode='AccessExclusiveLock' AND granted)",
+                )
+                .bind(self.table_oid)
+                .fetch_one(&mut *tx)
+                .await?;
+                ensure!(
+                    locked,
+                    "unexpected catalog change: migration did not lock its original table"
+                );
+            } else {
+                self.check_table_identity(&mut tx).await?;
+            }
+        }
+        if next != "completed" {
+            state::mark_activity(&mut tx, false).await?;
+        }
         self.checkpoint(&mut tx, next).await?;
         tx.commit().await?;
         Ok(())

@@ -8,6 +8,19 @@ use crate::util;
 use anyhow::{ensure, Result};
 
 impl State {
+    pub async fn check_table_identity(&self, db: &mut Session) -> Result<()> {
+        let relation = super::q(&self.plan.schema, &self.plan.table);
+        let oid: Option<i64> = sqlx::query_scalar("SELECT to_regclass($1)::oid::bigint")
+            .bind(&relation)
+            .fetch_one(db)
+            .await?;
+        ensure!(
+            oid == Some(self.table_oid),
+            "unexpected catalog change: migration table {relation} was replaced"
+        );
+        Ok(())
+    }
+
     pub async fn snapshot(&self, db: &mut Session) -> Result<String> {
         // A concurrent build may commit before its checkpoint; verify its name in index::run.
         let pending = match self.phase.as_str() {
