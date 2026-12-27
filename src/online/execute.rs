@@ -18,9 +18,6 @@ async fn statements(db: &mut Session, sql: &[String]) -> Result<()> {
 
 impl State {
     async fn checkpoint(&mut self, db: &mut Session, phase: &str) -> Result<()> {
-        if self.phase.is_empty() {
-            state::mark_activity(db, true).await?;
-        }
         if matches!(phase, "ready" | "completed") {
             self.check_roles(db).await?;
         }
@@ -36,6 +33,7 @@ impl State {
     pub async fn install(&mut self, db: &mut Session) -> Result<()> {
         let mut tx = db.begin().await?;
         self.id = state::initialize(&mut tx).await?;
+        state::mark_activity(&mut tx, true).await?;
         self.table_oid = sqlx::query_scalar("SELECT $1::regclass::oid::bigint")
             .bind(super::q(&self.plan.schema, &self.plan.table))
             .fetch_one(&mut *tx)
