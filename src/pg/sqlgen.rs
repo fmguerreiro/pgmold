@@ -1326,7 +1326,8 @@ fn escape_string(value: &str) -> String {
 fn format_role_name(role: &str) -> String {
     match role {
         "PUBLIC" | "public" => "public".into(),
-        "CURRENT_ROLE" | "current_role" | "current_user" | "session_user" => role.into(),
+        "CURRENT_ROLE" | "current_role" => "CURRENT_USER".into(),
+        "current_user" | "session_user" => role.into(),
         _ => quote_ident(crate::util::decode_role_name(role)),
     }
 }
@@ -4402,7 +4403,7 @@ mod tests {
 
         assert_eq!(
             generate_sql(&ops),
-            vec!["ALTER DEFAULT PRIVILEGES FOR ROLE CURRENT_ROLE GRANT SELECT ON TABLES TO \"Admin\";"]
+            vec!["ALTER DEFAULT PRIVILEGES FOR ROLE CURRENT_USER GRANT SELECT ON TABLES TO \"Admin\";"]
         );
     }
 
@@ -4620,6 +4621,10 @@ mod tests {
         assert_eq!(format_role_name("PUBLIC"), "public");
         assert_eq!(format_role_name("\0PUBLIC"), "\"PUBLIC\"");
         assert_eq!(format_role_name("Public"), "\"Public\"");
+        assert_eq!(format_role_name("CURRENT_ROLE"), "CURRENT_USER");
+        assert_eq!(format_role_name("current_role"), "CURRENT_USER");
+        assert_eq!(format_role_name("\0CURRENT_ROLE"), "\"CURRENT_ROLE\"");
+        assert_eq!(format_role_name("\0current_role"), "\"current_role\"");
         assert_eq!(format_role_name("current_user"), "current_user");
         assert_eq!(format_role_name("\0current_user"), "\"current_user\"");
 

@@ -320,8 +320,20 @@ async fn generated_grants_distinguish_current_role_from_a_named_role() {
         &std::collections::HashSet::new(),
     );
     let sql = generate_sql(&plan_migration(ops));
+    assert!(
+        sql.iter().any(|stmt| stmt.ends_with("TO CURRENT_USER;")),
+        "{sql:?}"
+    );
+    assert!(
+        sql.iter()
+            .any(|stmt| stmt.ends_with("TO \"CURRENT_ROLE\";")),
+        "{sql:?}"
+    );
     for stmt in sql.iter().filter(|stmt| stmt.starts_with("GRANT ")) {
-        sqlx::query(stmt).execute(&mut *tx).await.unwrap();
+        sqlx::query(stmt)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|error| panic!("Failed to execute {stmt}: {error}"));
     }
     let privileges: (bool, bool, bool) = sqlx::query_as(
         "SELECT has_table_privilege(current_user, 'public.role_grants', 'SELECT'),
