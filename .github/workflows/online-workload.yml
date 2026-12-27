@@ -18,18 +18,16 @@ permissions:
 
 jobs:
   workload:
-    name: PostgreSQL ${{ matrix.postgres }} ${{ matrix.tier }} ${{ matrix.mode }}
+    name: PostgreSQL ${{ matrix.postgres }} medium workload
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         postgres: ['15', '17']
-        tier: [smoke]
-        mode: [control]
     env:
       RUST_TOOLCHAIN: '1.98.0'
-      TIER: ${{ matrix.tier }}
+      TIER: medium
       CONTAINER_NAME: pgmold-online-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.postgres }}
       POSTGRES_PASSWORD: online-workload-only
     steps:
@@ -48,16 +46,6 @@ jobs:
       - name: Build pgmold
         if: ${{ !inputs.use-release-artifact }}
         run: cargo build --locked --release
-      - name: Build the original planner for comparison
-        run: |
-          cp target/release/pgmold "$RUNNER_TEMP/pgmold-serial"
-          base=7960a0bd5b05505cdca023025e77c803f49a3e3b
-          git fetch --depth=1 origin "$base"
-          original=.worktrees/disposable-agent/original-planner
-          git worktree add --detach --lock "$original" "$base"
-          cargo build --locked --release --manifest-path "$original/Cargo.toml" \
-            --target-dir "$PWD/target"
-          echo "PGMOLD_SERIAL=$RUNNER_TEMP/pgmold-serial" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         if: inputs.use-release-artifact
         with:
@@ -73,7 +61,7 @@ jobs:
           echo "::add-mask::$POSTGRES_PASSWORD"
           docker run --detach --name "$CONTAINER_NAME" --platform linux/amd64 \
             -e POSTGRES_PASSWORD -p 127.0.0.1:55432:5432 \
-            postgis/postgis:${{ matrix.postgres }}-3.5 -c max_connections=140
+            postgis/postgis:${{ matrix.postgres }}-3.5 -c max_connections=140 -c log_lock_waits=on
           for attempt in {1..60}; do
             if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
               docker exec "$CONTAINER_NAME" createdb -U postgres -T template0 pgmold_workload
@@ -89,8 +77,6 @@ jobs:
           echo "PostgreSQL did not become ready after $attempt attempts" >&2
           exit 1
       - name: Check host and run benchmark
-        env:
-          MODE: ${{ matrix.mode }}
         run: |
           mkdir -p online-workload-reports
           report=online-workload-reports
@@ -106,19 +92,22 @@ jobs:
           PY
           sampler=$!
           trap 'kill "$sampler"' EXIT
-          if [[ "$MODE" == control ]]; then
-            python3 -B tests/online/load/idle_control.py "$TIER" ./target/release/pgmold "$report/control.json"
-          else
-            python3 -B tests/online/load/run.py --tier "$TIER" \
-              --pgmold ./target/release/pgmold \
-              --output "$report/report.json" \
-              --restart-command "docker restart $CONTAINER_NAME"
-          fi
+          python3 -B tests/online/load/run.py --tier "$TIER" \
+            --pgmold ./target/release/pgmold \
+            --output "$report/report.json" \
+            --restart-command "docker restart $CONTAINER_NAME"
+      - name: Save PostgreSQL lock waits
+        if: always()
+        run: |
+          mkdir -p online-workload-reports
+          docker logs "$CONTAINER_NAME" > "$RUNNER_TEMP/postgres.log" 2>&1
+          awk '/still waiting for|acquired .* after .* ms|canceling autovacuum task/ {print; context=5; next} context>0 {print; context--}' \
+            "$RUNNER_TEMP/postgres.log" > online-workload-reports/lock-waits.txt
       - name: Upload workload reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: online-${{ matrix.mode }}-${{ env.TIER }}-pg${{ matrix.postgres }}
+          name: online-workload-${{ env.TIER }}-pg${{ matrix.postgres }}
           path: online-workload-reports/
           if-no-files-found: warn
       - name: Remove disposable cluster

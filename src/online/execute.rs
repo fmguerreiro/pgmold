@@ -18,8 +18,8 @@ async fn statements(db: &mut Session, sql: &[String]) -> Result<()> {
 
 impl State {
     async fn checkpoint(&mut self, db: &mut Session, phase: &str) -> Result<()> {
-        if self.phase.is_empty() || matches!(phase, "cleaned" | "rolled_back") {
-            state::mark_activity(db, self.phase.is_empty()).await?;
+        if self.phase.is_empty() {
+            state::mark_activity(db, true).await?;
         }
         if matches!(phase, "ready" | "completed") {
             self.check_roles(db).await?;
@@ -152,6 +152,10 @@ impl State {
             "cleaned" => &self.plan.cleanup,
             _ => unreachable!(),
         };
+        if next != "completed" {
+            // Wait for maintenance on migration state before taking application table locks.
+            state::mark_activity(&mut tx, false).await?;
+        }
         statements(&mut tx, sql).await?;
         self.checkpoint(&mut tx, next).await?;
         tx.commit().await?;
