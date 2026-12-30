@@ -2185,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "pgmold"
-version = "0.34.18"
+version = "0.35.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
