@@ -105,14 +105,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
-      - name: Pre-pull postgres image via ECR Public mirror
-        run: |
-          for attempt in 1 2 3 4 5; do
-            docker pull public.ecr.aws/docker/library/postgres:16.12 && break
-            echo "Pull attempt $attempt failed, retrying in $((attempt * 10))s..."
-            sleep $((attempt * 10))
-          done
-          docker tag public.ecr.aws/docker/library/postgres:16.12 postgres:16
+      - name: Pre-pull PostgreSQL
+        run: scripts/pull-postgres.sh 16.12 16
       - name: Pre-pull postgis image
         run: |
           for attempt in 1 2 3 4 5; do
@@ -132,14 +126,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
-      - name: Pre-pull postgres image via ECR Public mirror
-        run: |
-          for attempt in 1 2 3 4 5; do
-            docker pull public.ecr.aws/docker/library/postgres:16.12 && break
-            echo "Pull attempt $attempt failed, retrying in $((attempt * 10))s..."
-            sleep $((attempt * 10))
-          done
-          docker tag public.ecr.aws/docker/library/postgres:16.12 postgres:16
+      - name: Pre-pull PostgreSQL
+        run: scripts/pull-postgres.sh 16.12 16
       - name: Run corpus convergence tests
         run: cargo test --all-features --test corpus -- --ignored --test-threads=1
 
@@ -193,14 +181,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
-      - name: Pre-pull postgres image via ECR Public mirror
-        run: |
-          for attempt in 1 2 3 4 5; do
-            docker pull public.ecr.aws/docker/library/postgres:${{ matrix.pg-version }} && break
-            echo "Pull attempt $attempt failed, retrying in $((attempt * 10))s..."
-            sleep $((attempt * 10))
-          done
-          docker tag public.ecr.aws/docker/library/postgres:${{ matrix.pg-version }} postgres:${{ matrix.pg-version }}
+      - name: Pre-pull PostgreSQL
+        run: scripts/pull-postgres.sh ${{ matrix.pg-version }}
       - name: Run integration tests against PostgreSQL ${{ matrix.pg-version }}
         env:
           PGMOLD_TEST_PG_VERSION: ${{ matrix.pg-version }}

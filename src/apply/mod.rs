@@ -87,6 +87,11 @@ pub async fn apply_migration_with_schemas(
     options: ApplyOptions,
     target_schemas: &[String],
 ) -> Result<ApplyResult> {
+    let transaction = if options.dry_run {
+        None
+    } else {
+        Some(crate::online::begin_apply(connection).await?)
+    };
     let target = load_schema_sources(schema_sources)?;
     let current = introspect_schema(connection, target_schemas, false).await?;
 
@@ -111,20 +116,14 @@ pub async fn apply_migration_with_schemas(
 
     let sql = generate_sql(&ops);
 
-    if options.dry_run {
+    let Some(mut transaction) = transaction else {
         return Ok(ApplyResult {
             operations: ops,
             sql_statements: sql,
             lint_results,
             applied: false,
         });
-    }
-
-    let mut transaction = connection
-        .pool()
-        .begin()
-        .await
-        .map_err(|e| SchemaError::DatabaseError(format!("Failed to begin transaction: {e}")))?;
+    };
 
     for statement in &sql {
         transaction

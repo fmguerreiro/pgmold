@@ -46,7 +46,7 @@ static COMMENT_ON_BROAD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static GRANT_BROAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)\bGRANT\s+[^;]+;").unwrap());
+    LazyLock::new(|| Regex::new(r"(?is)\b(?:REVOKE\s+)?GRANT\s+[^;]+;").unwrap());
 
 static REVOKE_BROAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)\bREVOKE\s+[^;]+;").unwrap());
@@ -101,7 +101,7 @@ static COMMENT_ON_CONSTRAINT_CLAIM: LazyLock<Regex> =
 // keyword is optional so `GRANT SELECT ON public.users TO readonly;` is
 // not flagged.
 static GRANT_CLAIM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)\bGRANT\s+.+?\s+ON\s+.+?\s+TO\s+(?:"[^"]+"|\w+|PUBLIC)"#).unwrap()
+    Regex::new(r#"(?is)^(?:REVOKE\s+GRANT\s+OPTION\s+FOR\b|GRANT\s+.+?\s+ON\s+.+?\s+TO\s+(?:"[^"]+"|\w+|PUBLIC))"#).unwrap()
 });
 
 static REVOKE_CLAIM: LazyLock<Regex> = LazyLock::new(|| {

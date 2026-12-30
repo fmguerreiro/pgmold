@@ -415,8 +415,11 @@ pub(super) fn diff_policies(from_table: &Table, to_table: &Table) -> Vec<Migrati
 }
 
 pub(super) fn compute_policy_changes(from: &Policy, to: &Policy) -> PolicyChanges {
+    let roles_changed = from.roles != to.roles
+        && (from.roles.iter().any(|role| !to.roles.contains(role))
+            || to.roles.iter().any(|role| !from.roles.contains(role)));
     PolicyChanges {
-        roles: (from.roles != to.roles).then(|| to.roles.clone()),
+        roles: roles_changed.then(|| to.roles.clone()),
         using_expr: (!optional_expressions_equal(&from.using_expr, &to.using_expr))
             .then(|| to.using_expr.clone()),
         check_expr: (!optional_expressions_equal(&from.check_expr, &to.check_expr))

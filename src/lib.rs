@@ -9,6 +9,7 @@ pub mod filter;
 pub mod lint;
 pub mod migrate;
 pub mod model;
+pub mod online;
 pub mod parser;
 pub mod pg;
 pub mod plan;

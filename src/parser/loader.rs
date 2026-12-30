@@ -1,9 +1,11 @@
 use super::{
-    extract_function_references, extract_table_references, parse_sql_file, topological_sort,
+    apply_alter_default_privileges, extract_function_references, extract_table_references,
+    parse_authorization_statements, parse_sql_structure, topological_sort,
 };
 use crate::model::{dedup_overlong_identifiers, Schema};
 use crate::util::{Result, SchemaError};
 use glob::glob;
+use sqlparser::ast::AlterDefaultPrivileges;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +44,20 @@ fn extract_schema_dependencies(schema: &Schema) -> HashSet<String> {
 /// Load schemas from multiple sources (files, directories, glob patterns).
 /// Returns a merged Schema or error on conflicts.
 pub fn load_schema_sources(sources: &[String]) -> Result<Schema> {
+    let (mut schema, authorization_sources) = load_schema_structure(sources)?;
+    replay_authorization(&mut schema, authorization_sources)?;
+    schema.pending_policies = schema.finalize_partial();
+    Ok(schema)
+}
+
+pub(crate) struct AuthorizationSource {
+    pub(crate) sql: String,
+    pub(crate) default_privileges: Vec<AlterDefaultPrivileges>,
+}
+
+pub(crate) fn load_schema_structure(
+    sources: &[String],
+) -> Result<(Schema, Vec<AuthorizationSource>)> {
     // Resolve all sources to file paths, deduplicating
     let mut all_files: Vec<PathBuf> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
@@ -66,12 +82,16 @@ pub fn load_schema_sources(sources: &[String]) -> Result<Schema> {
 
     // Parse all files, tracking file paths for error messages
     let mut file_schemas: Vec<(PathBuf, Schema)> = Vec::new();
+    let mut authorization_sources = Vec::new();
     for file in &all_files {
-        let file_str = file.to_str().ok_or_else(|| {
-            SchemaError::ParseError(format!("Path contains invalid UTF-8: {}", file.display()))
-        })?;
-        let schema = parse_sql_file(file_str)?;
+        let content = std::fs::read_to_string(file)
+            .map_err(|e| SchemaError::ParseError(format!("Failed to read file: {e}")))?;
+        let (schema, default_privileges) = parse_sql_structure(&content)?;
         file_schemas.push((file.clone(), schema));
+        authorization_sources.push(AuthorizationSource {
+            sql: content,
+            default_privileges,
+        });
     }
 
     // Sort files topologically based on dependencies
@@ -108,7 +128,20 @@ pub fn load_schema_sources(sources: &[String]) -> Result<Schema> {
     dedup_overlong_identifiers(&mut merged.overlong_identifiers);
 
     merged.pending_policies = merged.finalize_partial();
-    Ok(merged)
+    Ok((merged, authorization_sources))
+}
+
+pub(crate) fn replay_authorization(
+    schema: &mut Schema,
+    sources: Vec<AuthorizationSource>,
+) -> Result<()> {
+    for source in sources {
+        for statement in source.default_privileges {
+            apply_alter_default_privileges(statement, schema);
+        }
+        parse_authorization_statements(&source.sql, schema)?;
+    }
+    Ok(())
 }
 
 /// Resolve a source pattern to a list of SQL file paths.
@@ -304,6 +337,32 @@ mod tests {
             .collect();
         names.sort_unstable();
         assert_eq!(names, vec![long_a.as_str(), long_b.as_str()]);
+    }
+
+    #[test]
+    fn directory_authorization_follows_file_order() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("0_table.sql"),
+            "CREATE TABLE public.t (id INT);",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("1_revoke.sql"),
+            "REVOKE SELECT ON public.t FROM reader;",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("2_grant.sql"),
+            "GRANT SELECT ON public.t TO reader;",
+        )
+        .unwrap();
+
+        let schema = load_schema_sources(&[dir.path().to_string_lossy().into_owned()]).unwrap();
+        assert!(schema.tables["public.t"]
+            .grants
+            .iter()
+            .any(|grant| grant.grantee == "reader"));
     }
 
     #[test]
@@ -702,6 +761,30 @@ CREATE TRIGGER "on_auth_user_created" AFTER INSERT ON "auth"."users" FOR EACH RO
 
         assert_eq!(schema.domains.len(), 1);
         assert!(schema.domains.contains_key("public.email"));
+    }
+
+    #[test]
+    fn default_privileges_replay_in_source_order() {
+        let dir = TempDir::new().unwrap();
+        let grant_path = dir.path().join("grant.sql");
+        let revoke_path = dir.path().join("revoke.sql");
+        fs::write(
+            &grant_path,
+            "ALTER DEFAULT PRIVILEGES FOR ROLE owner GRANT SELECT ON TABLES TO reader;",
+        )
+        .unwrap();
+        fs::write(
+            &revoke_path,
+            "ALTER DEFAULT PRIVILEGES FOR ROLE owner REVOKE SELECT ON TABLES FROM reader;",
+        )
+        .unwrap();
+
+        let sources = vec![
+            grant_path.display().to_string(),
+            revoke_path.display().to_string(),
+        ];
+        let schema = load_schema_sources(&sources).unwrap();
+        assert!(schema.default_privileges.is_empty());
     }
 
     #[test]
@@ -1228,6 +1311,120 @@ CREATE TRIGGER "on_auth_user_created" AFTER INSERT ON "auth"."users" FOR EACH RO
             !grant.privileges.contains(&crate::model::Privilege::Delete),
             "DELETE should have been revoked in three-file scenario"
         );
+    }
+
+    #[test]
+    fn cross_file_authorization_follows_source_and_statement_order() {
+        let temp = TempDir::new().unwrap();
+        let objects = temp.path().join("objects.sql");
+        let first = temp.path().join("first.sql");
+        let second = temp.path().join("second.sql");
+        fs::write(&objects, "CREATE TABLE items (id integer);").unwrap();
+        let grant = "GRANT SELECT ON items TO load_old, load_new;";
+        let revoke = "REVOKE SELECT ON items FROM load_old, load_new;";
+        for (before, after, expected) in [
+            (revoke, grant, vec!["load_new", "load_old"]),
+            (grant, revoke, vec![]),
+        ] {
+            fs::write(&first, before).unwrap();
+            fs::write(&second, after).unwrap();
+            for sources in [
+                vec![
+                    objects.display().to_string(),
+                    first.display().to_string(),
+                    second.display().to_string(),
+                ],
+                vec![
+                    first.display().to_string(),
+                    second.display().to_string(),
+                    objects.display().to_string(),
+                ],
+            ] {
+                let schema = load_schema_sources(&sources).unwrap();
+                let grantees: Vec<_> = schema.tables["public.items"]
+                    .grants
+                    .iter()
+                    .map(|grant| grant.grantee.as_str())
+                    .collect();
+                assert_eq!(grantees, expected, "{sources:?}");
+            }
+            fs::write(&first, format!("{before}\n{after}")).unwrap();
+            let schema =
+                load_schema_sources(&[first.display().to_string(), objects.display().to_string()])
+                    .unwrap();
+            let grantees: Vec<_> = schema.tables["public.items"]
+                .grants
+                .iter()
+                .map(|grant| grant.grantee.as_str())
+                .collect();
+            assert_eq!(grantees, expected);
+        }
+    }
+
+    #[test]
+    fn authorization_order_is_independent_of_dependency_sorting() {
+        let temp = TempDir::new().unwrap();
+        let view = temp.path().join("view.sql");
+        let table = temp.path().join("table.sql");
+        fs::write(
+            &view,
+            "CREATE VIEW item_view AS SELECT * FROM items; GRANT SELECT ON items TO reader;",
+        )
+        .unwrap();
+        fs::write(
+            &table,
+            "CREATE TABLE items (id integer); REVOKE SELECT ON items FROM reader;",
+        )
+        .unwrap();
+        let schema =
+            load_schema_sources(&[view.display().to_string(), table.display().to_string()])
+                .unwrap();
+        assert!(schema.tables["public.items"].grants.is_empty());
+
+        let schema =
+            load_schema_sources(&[table.display().to_string(), view.display().to_string()])
+                .unwrap();
+        assert!(schema.tables["public.items"]
+            .grants
+            .iter()
+            .any(|grant| grant.grantee == "reader"
+                && grant.privileges.contains(&crate::model::Privilege::Select)));
+    }
+
+    #[test]
+    fn cross_file_schema_wide_grants_and_revokes_follow_source_order() {
+        let temp = TempDir::new().unwrap();
+        let objects = temp.path().join("objects.sql");
+        let grants = temp.path().join("grants.sql");
+        let revokes = temp.path().join("revokes.sql");
+        fs::write(&objects, "CREATE TABLE items (id integer);").unwrap();
+        fs::write(
+            &grants,
+            "GRANT SELECT ON ALL TABLES IN SCHEMA public TO load_old, load_new;",
+        )
+        .unwrap();
+        fs::write(
+            &revokes,
+            "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM load_old, load_new;",
+        )
+        .unwrap();
+        for (first, second, expected) in [
+            (&grants, &revokes, vec![]),
+            (&revokes, &grants, vec!["load_new", "load_old"]),
+        ] {
+            let schema = load_schema_sources(&[
+                first.display().to_string(),
+                objects.display().to_string(),
+                second.display().to_string(),
+            ])
+            .unwrap();
+            let grantees: Vec<_> = schema.tables["public.items"]
+                .grants
+                .iter()
+                .map(|grant| grant.grantee.as_str())
+                .collect();
+            assert_eq!(grantees, expected);
+        }
     }
 
     #[test]
