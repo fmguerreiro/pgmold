@@ -221,7 +221,7 @@ struct OnlineOptions {
     /// Maximum rows per backfill batch
     #[arg(long)]
     batch_size: Option<i64>,
-    /// Delay between batches in milliseconds
+    /// Minimum delay after each committed backfill batch in milliseconds
     #[arg(long)]
     batch_delay_ms: Option<u64>,
     /// Lock timeout in milliseconds

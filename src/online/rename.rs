@@ -148,6 +148,16 @@ pub(super) async fn views(
         let view = q(&schema, alias);
         let role = qi(role);
         let ns = qi(&schema);
+        let check_acl = super::lit(&format!(
+            "BEGIN IF EXISTS (
+                SELECT FROM pg_namespace n, aclexplode(n.nspacl) a
+                WHERE n.oid={schema_name}::regnamespace AND a.grantee<>n.nspowner
+                UNION ALL SELECT FROM pg_class c, aclexplode(c.relacl) a
+                WHERE c.oid={view_name}::regclass AND a.grantee<>c.relowner
+            ) THEN RAISE EXCEPTION 'unsafe default privileges on version schema or view'; END IF; END;",
+            schema_name = super::lit(&ns),
+            view_name = super::lit(&view),
+        ));
         views.expose.extend([
             format!("CREATE SCHEMA {ns}"),
             format!("REVOKE ALL ON SCHEMA {ns} FROM PUBLIC"),
@@ -156,16 +166,7 @@ pub(super) async fn views(
                 projection.join(", ")
             ),
             format!("REVOKE ALL ON {view} FROM PUBLIC"),
-            format!(
-                "DO $pgmold$ BEGIN IF EXISTS (
-                    SELECT FROM pg_namespace n, aclexplode(n.nspacl) a
-                    WHERE n.oid={schema_name}::regnamespace AND a.grantee<>n.nspowner
-                    UNION ALL SELECT FROM pg_class c, aclexplode(c.relacl) a
-                    WHERE c.oid={view_name}::regclass AND a.grantee<>c.relowner
-                ) THEN RAISE EXCEPTION 'unsafe default privileges on version schema or view'; END IF; END $pgmold$",
-                schema_name = super::lit(&ns),
-                view_name = super::lit(&view),
-            ),
+            format!("DO {check_acl}"),
             format!("GRANT USAGE ON SCHEMA {ns} TO {role}"),
             format!("GRANT SELECT ON {view} TO {role}"),
         ]);

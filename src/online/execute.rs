@@ -7,12 +7,38 @@ use crate::pg::connection::PgConnection;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use sqlx::Connection;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+const INITIAL_DELAY_MS: u64 = 20;
+const MAX_DELAY_MS: u64 = 50;
+
+async fn copy_pressure(db: &mut Session) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(bool_or(backend_type = 'client backend' AND state = 'active'
+                AND (wait_event = 'WALWrite' OR
+                     (wait_event_type IN ('Lock', 'IO')
+                      AND query_start < statement_timestamp() - interval '20 milliseconds'))), false),
+            COALESCE(bool_or(backend_type IS NULL OR
+                             (backend_type = 'client backend' AND state = 'disabled')), false)
+         FROM pg_catalog.pg_stat_activity
+         WHERE datname = current_database() AND pid <> pg_backend_pid()",
+    )
+    .fetch_one(db)
+    .await
+}
 
 async fn statements(db: &mut Session, sql: &[String]) -> Result<()> {
-    for statement in sql {
-        sqlx::query(statement).execute(&mut *db).await?;
-    }
+    let batch;
+    let sql = match sql {
+        [] => return Ok(()),
+        [statement] => statement,
+        _ => {
+            batch = sql.join("\n;\n");
+            &batch
+        }
+    };
+    sqlx::raw_sql(sql).execute(db).await?;
     Ok(())
 }
 
@@ -79,6 +105,10 @@ impl State {
 
     async fn copy(&mut self, db: &mut Session) -> Result<()> {
         let batch = self.plan.batch.as_deref().context("missing batch SQL")?;
+        let minimum = self.options.batch_delay_ms;
+        let initial_delay = INITIAL_DELAY_MS.max(minimum);
+        let mut delay = initial_delay;
+        let mut next_sample = (minimum < MAX_DELAY_MS).then(|| Instant::now() + SAMPLE_INTERVAL);
         loop {
             let mut tx = db.begin().await?;
             // A generic plan cannot use the primary key cursor as an index bound.
@@ -103,8 +133,24 @@ impl State {
             self.last_key = last_key;
             self.save(&mut tx).await?;
             tx.commit().await?;
-            if self.options.batch_delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(self.options.batch_delay_ms)).await;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if next_sample.is_some_and(|at| Instant::now() >= at) {
+                delay = match copy_pressure(db).await {
+                    Ok((true, masked)) => {
+                        let floor = if masked { initial_delay } else { minimum };
+                        (delay + 5).clamp(floor, MAX_DELAY_MS)
+                    }
+                    Ok((false, false)) => delay.saturating_sub(1).max(minimum),
+                    Ok((false, true)) => delay.max(initial_delay),
+                    Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501") => {
+                        next_sample = None;
+                        initial_delay
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                next_sample = next_sample.map(|_| Instant::now() + SAMPLE_INTERVAL);
             }
         }
     }

@@ -125,8 +125,23 @@ blocker_pid=
 wait "$worker_pid"
 worker_pid=
 assert_sql "SELECT value FROM public.copy_items WHERE id=1" '00000000-0000-0000-0000-000000000016'
-action rollback "$id" --drained >"$work/rollback.json"
-assert_sql "SELECT value FROM public.copy_items WHERE id=60" '00000000-0000-0000-0000-000000000060'
+rollback_blocker="datname=current_database() AND application_name='${role}_rollback_blocker' AND wait_event='PgSleep'"
+PGAPPNAME="${role}_rollback_blocker" psql "$PGMOLD_DATABASE_URL" -X -qAt -v ON_ERROR_STOP=1 \
+    -c 'BEGIN; SELECT id FROM public.copy_items WHERE id=60; SELECT pg_sleep(120)' \
+    >"$work/blocker.out" 2>"$work/blocker.err" &
+blocker_pid=$!
+await_sql "SELECT count(*) FROM pg_stat_activity WHERE $rollback_blocker"
+blocker_backend=$(sql -c "SELECT pid FROM pg_stat_activity WHERE $rollback_blocker")
+assert_sql "SET ROLE \"$role\"; SET search_path TO $path; UPDATE copy_items SET value='00000000-0000-0000-0000-000000000061' WHERE id=60 RETURNING pg_typeof(value)::text" uuid
+PGAPPNAME=pgmold_copy_rollback action rollback "$id" --drained >"$work/rollback.json" 2>"$work/rollback.err" &
+worker_pid=$!
+await_sql "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING(pid) WHERE a.datname=current_database() AND a.application_name='pgmold_copy_rollback' AND l.relation='public.copy_items'::regclass AND l.mode='AccessExclusiveLock' AND NOT l.granted"
+sql -c "SELECT pg_terminate_backend($blocker_backend)" >/dev/null
+wait "$blocker_pid" 2>/dev/null || :
+blocker_pid=
+wait "$worker_pid" || { cat "$work/rollback.err" >&2; fail 'copy rollback failed'; }
+worker_pid=
+assert_sql "SELECT value FROM public.copy_items WHERE id=60" '00000000-0000-0000-0000-000000000061'
 plan_empty "$work/text.sql"
 
 # Bad existing data stops a batch without exposing its contents or a view.
@@ -152,7 +167,8 @@ assert_sql "SELECT value::text FROM public.copy_items WHERE id=200" '00000000-00
 plan_empty "$work/uuid.sql"
 
 expect_fail "$PGMOLD_BIN" online start --json -s "sql:$work/required.sql" --role "$role"
-"$PGMOLD_BIN" online start --json -s "sql:$work/required.sql" --role "$role" --populate "'legacy'::text" --batch-size 1 >"$work/required-start.json"
+population='legacy$pgmold$'
+"$PGMOLD_BIN" online start --json -s "sql:$work/required.sql" --role "$role" --populate "'$population'::text" --batch-size 1 >"$work/required-start.json"
 id=$(jq -er '.id' "$work/required-start.json")
 path=$(jq -er '.search_path' "$work/required-start.json")
 sql -c "SET ROLE \"$role\"; INSERT INTO public.copy_items (id,value) VALUES (300,NULL); SET search_path TO $path; INSERT INTO copy_items (id,value,label) VALUES (301,NULL,'new')" >/dev/null
@@ -161,5 +177,6 @@ expect_fail action rollback "$id" --drained
 action complete "$id" --drained >"$work/required-complete.json"
 action cleanup "$id" --drained >"$work/required-cleanup.json"
 assert_sql "SELECT count(*) FROM public.copy_items WHERE label IS NULL" 0
+assert_sql "SELECT label FROM public.copy_items WHERE id = 1" "$population"
 plan_empty "$work/required.sql"
 echo 'online copy regression passed'

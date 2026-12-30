@@ -191,7 +191,7 @@ sql -c 'ALTER TABLE lifecycle_orders ADD COLUMN unexpected integer'
 expect_fail start
 expect_fail action complete "$id" --drained
 sql -c 'ALTER TABLE lifecycle_orders DROP COLUMN unexpected'
-block_table
+block_view
 start_bg action complete "$id" --drained
 await_blocked_writer
 expect_fail action rollback "$id" --drained

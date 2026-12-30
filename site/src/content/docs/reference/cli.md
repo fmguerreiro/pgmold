@@ -104,7 +104,9 @@ All rows require PostgreSQL 15 or later and use the lock timeout below. The prev
 
 Conversions and required-column additions require a stable primary key and at least one `--role`. They use a trigger and batches and reject row-level security, rules and existing triggers. The changed column cannot be generated. Conversion supports only simple non-constraint indexes on the converted column.
 
-For text to UUID, use `--forward '$value::uuid' --reverse-expression '$value::text'`. Existing text must already match PostgreSQL's canonical UUID spelling. For a required column, use a non-null string, numeric or boolean literal, optionally cast to a supported built-in type, for example `--populate "'legacy'::text"`. Until completion, the trigger also fills nulls on writes.
+For text to UUID, use `--forward '$value::uuid' --reverse-expression '$value::text'`. Existing text must already match PostgreSQL's canonical UUID spelling. Under heavy write load, rollback can slow application requests even while writes continue. Test rollback at your expected write rate before deploying.
+
+For a required column, use a non-null string, numeric or boolean literal, optionally cast to a supported built-in type, for example `--populate "'legacy'::text"`. Until completion, the trigger also fills nulls on writes.
 
 ### Options
 
@@ -118,9 +120,11 @@ For text to UUID, use `--forward '$value::uuid' --reverse-expression '$value::te
 | `--reverse-expression <EXPR>` | Reverse conversion expression containing `$value` |
 | `--populate <EXPR>` | Expression to populate a required column |
 | `--batch-size <ROWS>` | Maximum rows per copy batch; default 500 |
-| `--batch-delay-ms <MS>` | Delay between copy batches; default 0 |
+| `--batch-delay-ms <MS>` | Minimum pause after each committed batch; default 0 |
 | `--lock-timeout-ms <MS>` | PostgreSQL lock wait timeout; default 1000 ms |
 | `--json` | Machine-readable output |
+
+Copies start or resume with a 20 ms pause. pgmold increases it to at most 50 ms when other clients in the same database wait for transaction log writes or when slow queries wait on locks or I/O. It gradually shortens the pause only when it sees no such waits and PostgreSQL reports activity for all clients in the database. If activity is hidden, the pause stays at or above 20 ms. The configured minimum always takes precedence, even above 50 ms.
 
 The timeout bounds individual PostgreSQL lock waits, not total migration duration or concurrent index build time. Choose a budget appropriate for the application, and stop if lock waits, write failures or data validation exceed it. `--zero-downtime` preview cannot be combined with reverse, filtering, grant, destructive or validation options.
 

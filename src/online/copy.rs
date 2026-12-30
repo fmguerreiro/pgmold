@@ -290,16 +290,11 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
             .await
             .context("invalid target default")?;
     }
-    result.install.push(add_column(name, &added));
     result.internal_columns.push(marker.clone());
     if !*required {
         result.internal_columns.push(shadow.clone());
     }
     result.internal_triggers.push(trigger.clone());
-    result.install.push(format!(
-        "ALTER TABLE {relation} ADD COLUMN {} boolean NOT NULL DEFAULT false",
-        qi(&marker)
-    ));
     let (body, validation) = if *required {
         let populate = expression(ctx.options.populate.as_ref(), "populate", None)?;
         let type_sql = column_type_sql(name, &added)?;
@@ -357,8 +352,15 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
     } else {
         " EXCEPTION WHEN data_exception THEN RAISE EXCEPTION USING ERRCODE = '22000', MESSAGE = 'conversion failed';"
     };
-    let function_sql = format!("CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $pgmold$ BEGIN {body}{handler} END; $pgmold$");
-    result.install.push(function_sql);
+    let body = lit(&format!("BEGIN {body}{handler} END;"));
+    result.install.push(format!(
+        "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS {body}"
+    ));
+    result.install.push(format!(
+        "{}, ADD COLUMN {} boolean NOT NULL DEFAULT false",
+        add_column(name, &added).trim_end_matches(';'),
+        qi(&marker)
+    ));
     result.install.push(format!("CREATE TRIGGER {} BEFORE INSERT OR UPDATE ON {relation} FOR EACH ROW EXECUTE FUNCTION {function}()", qi(&trigger)));
     if !*required {
         let acl = sqlx::query("SELECT CASE WHEN x.grantee = 0 THEN NULL ELSE r.rolname::text END AS grantee, x.privilege_type::text AS privilege, x.is_grantable, x.grantor = current_user::pg_catalog.regrole AS own_grant FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x LEFT JOIN pg_catalog.pg_roles r ON r.oid=x.grantee WHERE a.attrelid=$1::pg_catalog.regclass AND a.attname=$2")
@@ -393,7 +395,8 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
         ));
     }
     result.batch = Some(batch_sql(&relation, &key, &marker, ctx.options.batch_size));
-    result.validate.push(format!("DO $pgmold$ BEGIN IF EXISTS (SELECT 1 FROM {relation} AS t WHERE {validation}) THEN RAISE EXCEPTION 'copy validation failed'; END IF; END; $pgmold$"));
+    let validation = lit(&format!("BEGIN IF EXISTS (SELECT 1 FROM {relation} AS t WHERE {validation}) THEN RAISE EXCEPTION 'copy validation failed'; END IF; END;"));
+    result.validate.push(format!("DO {validation}"));
     let mut columns = Vec::new();
     let order = if target.column_order.is_empty() {
         target.columns.keys().cloned().collect::<Vec<_>>()

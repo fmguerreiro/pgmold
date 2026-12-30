@@ -30,7 +30,7 @@ WITH namespaces AS (
     UNION ALL SELECT f::text FROM pg_proc f JOIN pg_namespace n ON n.oid=f.pronamespace
       WHERE n.nspname='_pgmold' OR n.nspname=ANY($2::text[]) OR
         (n.nspname NOT IN ('pg_catalog','information_schema') AND f.prokind IN ('f','p')
-          AND (EXISTS (SELECT FROM relations r WHERE r.oid=$4::bigint::oid AND strpos(lower(f.prosrc),lower(r.relname))>0)
+          AND (strpos(lower(f.prosrc),(SELECT lower(relname) FROM relations WHERE oid=$4::bigint::oid))>0
             OR EXISTS (SELECT FROM unnest($5::text[]) col WHERE strpos(lower(f.prosrc),lower(col))>0)))
     UNION ALL SELECT d::text FROM pg_description d WHERE d.objoid = ANY(ARRAY(SELECT oid FROM relations))
       AND d.classoid='pg_class'::regclass
