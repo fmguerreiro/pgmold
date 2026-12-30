@@ -12,7 +12,8 @@ expect_fail() { if "$@" >"$work/error.out" 2>"$work/error.err"; then fail "unexp
 reason() { grep -Eqi "$1" "$work/error.err" "$work/error.out" || { cat "$work/error.err" "$work/error.out" >&2; fail "missing diagnostic: $1"; }; }
 cleanup() {
     [ -z "${fault_installed:-}" ] || sql -c 'DROP EVENT TRIGGER IF EXISTS guard_fail_policy; DROP SCHEMA IF EXISTS guard_fault CASCADE' >/dev/null 2>&1 || :
-    [ -z "${role:-}" ] || sql -c "DROP OWNED BY \"$role\"; DROP ROLE IF EXISTS \"$role\"" >/dev/null 2>&1 || :
+    [ -z "${public_defaults_installed:-}" ] || sql -c 'ALTER DEFAULT PRIVILEGES REVOKE ALL ON SCHEMAS FROM PUBLIC; ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM PUBLIC' >/dev/null 2>&1 || :
+    [ -z "${role:-}" ] || sql -c "ALTER DEFAULT PRIVILEGES REVOKE ALL ON SCHEMAS FROM \"$role\"; ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM \"$role\"; DROP OWNED BY \"$role\"; DROP ROLE IF EXISTS \"$role\"" >/dev/null 2>&1 || :
     [ -z "${reader:-}" ] || sql -c "DROP OWNED BY \"$reader\"; DROP ROLE IF EXISTS \"$reader\"" >/dev/null 2>&1 || :
     rm -rf "$work"
 }
@@ -42,6 +43,7 @@ assert_rejected() {
 reset_tables() { sql -c 'DROP TABLE IF EXISTS public.guard_items CASCADE; DROP TABLE IF EXISTS public.guard_other CASCADE' >/dev/null; }
 assert_sql "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S','f')" 0
 assert_sql "SELECT to_regnamespace('_pgmold') IS NULL" t
+assert_sql "SELECT count(*) FROM pg_default_acl WHERE defaclrole=current_user::regrole AND defaclnamespace=0 AND defaclobjtype IN ('n','r')" 0
 suffix=$(sql -c 'SELECT oid FROM pg_database WHERE datname=current_database()')
 role="guard_app_$suffix"
 sql -c "CREATE ROLE \"$role\" NOLOGIN; REVOKE CREATE ON SCHEMA public FROM PUBLIC" >/dev/null
@@ -89,11 +91,20 @@ echo "GRANT SELECT (id) ON public.guard_items TO \"$reader\";" >>"$work/inherite
 assert_rejected 'overlap' "$work/inherited.sql" --role "$reader" "${rename[@]}"
 assert_rejected 'overlap' "$work/inherited.sql" "${rename[@]}" --role "$reader"
 sql -c "REVOKE \"$reader\" FROM \"$role\""
+for privilege in INSERT UPDATE; do
+    sql -c "GRANT $privilege (old_value) ON public.guard_items TO \"$reader\"" >/dev/null
+    cp "$work/inherited.sql" "$work/write-only.sql"
+    echo "GRANT $privilege (new_value) ON public.guard_items TO \"$reader\";" >>"$work/write-only.sql"
+    assert_rejected 'INSERT or UPDATE without SELECT' "$work/write-only.sql" --role "$reader" "${rename[@]}"
+    sql -c "REVOKE $privilege (old_value) ON public.guard_items FROM \"$reader\"" >/dev/null
+done
 start "$work/inherited.sql" --role "$reader" "${rename[@]}" >"$work/isolated.json"
 id=$(jq -er .id "$work/isolated.json")
 sql -c "GRANT \"$reader\" TO \"$role\""
 expect_fail start "$work/inherited.sql" --role "$reader" "${rename[@]}"; reason 'overlap'
-expect_fail "$PGMOLD_BIN" online status --json; reason 'overlap'
+"$PGMOLD_BIN" online status --json >"$work/overlap-status.json"
+phase=$(jq -er .phase "$work/isolated.json")
+jq -e --arg id "$id" --arg phase "$phase" '.id == $id and .phase == $phase and .search_path == null and (.error | test("overlap"; "i")) and .next == []' "$work/overlap-status.json" >/dev/null || fail 'overlap status did not fail closed'
 expect_fail action complete "$id" --drained; reason 'overlap'
 sql -c "REVOKE \"$reader\" FROM \"$role\""
 action resume "$id" >"$work/resumed.json"
@@ -179,6 +190,24 @@ CREATE TABLE public.guard_items (id integer PRIMARY KEY, old_value uuid);
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.guard_items TO "$role";
 SQL
 convert=(--role "$role" --forward '$value::uuid' --reverse-expression '$value::text')
+# A finished migration already owns the private state, so initialization cannot catch these grants.
+owner=$(sql -c 'SELECT quote_ident(current_user)')
+for object in SCHEMAS TABLES; do
+    sql -c "ALTER DEFAULT PRIVILEGES GRANT ALL ON $object TO \"$role\"" >/dev/null
+    cp "$work/convert.sql" "$work/defaults.sql"
+    echo "ALTER DEFAULT PRIVILEGES FOR ROLE $owner GRANT ALL ON $object TO $owner, \"$role\";" >>"$work/defaults.sql"
+    assert_rejected 'unsafe default privileges' "$work/defaults.sql" "${convert[@]}"
+    sql -c "ALTER DEFAULT PRIVILEGES REVOKE ALL ON $object FROM \"$role\"" >/dev/null
+done
+public_defaults_installed=1
+sql -c 'ALTER DEFAULT PRIVILEGES GRANT ALL ON SCHEMAS TO PUBLIC; ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO PUBLIC' >/dev/null
+cp "$work/convert.sql" "$work/defaults.sql"
+for object in SCHEMAS TABLES; do
+    echo "ALTER DEFAULT PRIVILEGES FOR ROLE $owner GRANT ALL ON $object TO $owner, PUBLIC;" >>"$work/defaults.sql"
+done
+preview "$work/defaults.sql" "${convert[@]}" >/dev/null
+sql -c 'ALTER DEFAULT PRIVILEGES REVOKE ALL ON SCHEMAS FROM PUBLIC; ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM PUBLIC' >/dev/null
+public_defaults_installed=
 cat >"$work/unrelated-function.sql" <<'SQL'
 CREATE FUNCTION public.read_unrelated(v_old_value text) RETURNS text LANGUAGE sql AS $$ SELECT lower(v_old_value) $$;
 SQL

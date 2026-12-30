@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context as _, Result};
 use sqlx::Row;
 
-use super::{index, lit, q, qi, rename, Context, Plan};
+use super::{index, lit, q, qi, views, Context, Kind, Plan, RollbackUntil};
 use crate::diff::MigrationOp;
 use crate::model::{Column, PgType, QualifiedName, Table};
 
@@ -106,8 +106,7 @@ async fn check_expression(db: &mut sqlx::PgConnection, expr: &str, ty: &str) -> 
     Ok(())
 }
 
-fn add_column(table: &QualifiedName, column: &Column) -> String {
-    let mut column = column.clone();
+fn add_column(table: &QualifiedName, mut column: Column) -> String {
     column.nullable = true;
     column.default = None;
     column.comment = None;
@@ -143,7 +142,7 @@ async fn check_table(
     let triggers: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = $1::pg_catalog.regclass AND NOT tgisinternal").bind(&relation).fetch_one(&mut *ctx.db).await?;
     ensure!(triggers == 0, "copy does not support existing triggers");
     if let Some(column) = source {
-        rename::check_functions(ctx.db, &[&name.name, column]).await?;
+        views::check_functions(ctx.db, &[&name.name, column]).await?;
         let deps: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid WHERE d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid=$1::pg_catalog.regclass AND a.attname=$2 AND NOT (d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid=d.objid AND c.relkind='i')) AND NOT (d.classid='pg_catalog.pg_attrdef'::pg_catalog.regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_attrdef ad WHERE ad.oid=d.objid AND ad.adrelid=a.attrelid AND ad.adnum=a.attnum))")
             .bind(&relation).bind(column).fetch_one(&mut *ctx.db).await?;
         let views: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid=$1::pg_catalog.regclass AND d.classid='pg_catalog.pg_rewrite'::pg_catalog.regclass)")
@@ -192,36 +191,125 @@ fn batch_sql(relation: &str, key: &[String], marker: &str, size: i64) -> String 
     )
 }
 
-pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
-    let candidates: Vec<_> = ctx
-        .migration
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            MigrationOp::AlterColumn {
-                table,
-                column,
-                changes,
-            } if changes.data_type.is_some() => Some((table.clone(), column.clone(), false)),
-            MigrationOp::AddColumn { table, column } if !column.nullable => {
-                Some((table.clone(), column.name.clone(), true))
-            }
-            _ => None,
-        })
-        .collect();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyKind {
+    Required,
+    Convert,
+}
+
+struct CopyRule {
+    body: String,
+    validation: String,
+    handler: &'static str,
+}
+
+async fn required_rule(
+    db: &mut sqlx::PgConnection,
+    populate: Option<&String>,
+    result: &mut Plan,
+    column: &str,
+    added: &Column,
+    marker: &str,
+) -> Result<CopyRule> {
+    let populate = expression(populate, "populate", None)?;
+    check_expression(db, &populate, &column_type_sql(added)).await?;
+    let body = format!("IF NEW.{v} IS NULL THEN NEW.{v} := ({populate}); END IF; IF NEW.{v} IS NULL THEN RAISE EXCEPTION 'population produced NULL'; END IF; NEW.{m} := true; RETURN NEW;", v=qi(column), m=qi(marker));
+    result.details.push(format!(
+        "populate {column} using {populate}; validation: NOT NULL; rollback before ready"
+    ));
+    Ok(CopyRule {
+        body,
+        validation: format!("NOT {} OR {} IS NULL", qi(marker), qi(column)),
+        handler: "",
+    })
+}
+
+fn conversion_rule(
+    ctx: &Context<'_>,
+    result: &mut Plan,
+    current: &Table,
+    desired: &Column,
+    column: &str,
+    shadow: &str,
+    marker: &str,
+) -> Result<CopyRule> {
+    let old = current
+        .columns
+        .get(column)
+        .context("source column missing")?;
     ensure!(
-        candidates.len() == 1,
-        "copy requires exactly one conversion or required-column addition"
+        old.data_type == PgType::Text && desired.data_type == PgType::Uuid,
+        "only text to uuid conversion is supported"
     );
-    let (name, column, required) = &candidates[0];
-    let key = check_table(ctx, name, if *required { None } else { Some(column) }).await?;
+    ensure!(
+        old.generated.is_none(),
+        "copy does not support generated columns"
+    );
+    ensure!(
+        old.nullable == desired.nullable,
+        "convert nullability separately"
+    );
+    ensure!(
+        old.default.is_none(),
+        "conversion of a column with a default is unsupported"
+    );
+    let f = expression(
+        ctx.options.forward.as_ref(),
+        "forward",
+        Some(&format!("NEW.{}", qi(column))),
+    )?;
+    let r = expression(
+        ctx.options.reverse.as_ref(),
+        "reverse",
+        Some(&format!("NEW.{}", qi(shadow))),
+    )?;
+    result.changed_columns.push(column.to_owned());
+    let a = qi(column);
+    let b = qi(shadow);
+    let m = qi(marker);
+    let body = format!("IF TG_OP = 'INSERT' THEN IF NEW.{a} IS NULL AND NEW.{b} IS NOT NULL THEN NEW.{a} := ({r}); ELSIF NEW.{b} IS NULL THEN NEW.{b} := ({f}); END IF; ELSIF NEW.{a} IS DISTINCT FROM OLD.{a} AND NEW.{b} IS DISTINCT FROM OLD.{b} THEN NULL; ELSIF NEW.{a} IS DISTINCT FROM OLD.{a} THEN NEW.{b} := ({f}); ELSIF NEW.{b} IS DISTINCT FROM OLD.{b} THEN NEW.{a} := ({r}); ELSIF NOT OLD.{m} THEN NEW.{b} := ({f}); END IF; IF NEW.{a} IS DISTINCT FROM ({r}) OR NEW.{b} IS DISTINCT FROM ({f}) THEN RAISE EXCEPTION 'conversion does not round trip'; END IF; NEW.{m} := true; RETURN NEW;");
+    result.details.push(format!("{}: text -> uuid; forward {}; reverse {}; validate both directions; rollback before complete", column, ctx.options.forward.as_ref().unwrap(), ctx.options.reverse.as_ref().unwrap()));
+    Ok(CopyRule {
+        body,
+        validation: format!("NOT t.{m} OR t.{a} IS DISTINCT FROM t.{b}::text OR t.{b} IS DISTINCT FROM t.{a}::uuid"),
+        handler: " EXCEPTION WHEN data_exception THEN RAISE EXCEPTION USING ERRCODE = '22000', MESSAGE = 'conversion failed';",
+    })
+}
+
+pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
+    let mut candidates = ctx.migration.ops.iter().filter_map(|op| match op {
+        MigrationOp::AlterColumn {
+            table,
+            column,
+            changes,
+        } if changes.data_type.is_some() => {
+            Some((table.clone(), column.clone(), CopyKind::Convert))
+        }
+        MigrationOp::AddColumn { table, column } if !column.nullable => {
+            Some((table.clone(), column.name.clone(), CopyKind::Required))
+        }
+        _ => None,
+    });
+    let Some(candidate) = candidates.next().filter(|_| candidates.next().is_none()) else {
+        anyhow::bail!("copy requires exactly one conversion or required-column addition")
+    };
+    let (name, column, kind) = &candidate;
+    let key = check_table(
+        ctx,
+        name,
+        match kind {
+            CopyKind::Required => None,
+            CopyKind::Convert => Some(column),
+        },
+    )
+    .await?;
     ensure!(
         ctx.migration.ops.iter().all(|op| match op {
             MigrationOp::AlterColumn {
                 table, column: c, ..
-            } => !*required && table == name && c == column,
+            } => *kind == CopyKind::Convert && table == name && c == column,
             MigrationOp::AddColumn { table, column: c } =>
-                *required && table == name && c.name == *column,
+                *kind == CopyKind::Required && table == name && c.name == *column,
             MigrationOp::SetComment {
                 object_type: crate::diff::CommentObjectType::Column,
                 schema,
@@ -234,16 +322,15 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
         "copy must be the only schema change; split these operations: {:?}",
         ctx.migration.ops
     );
-    if *required {
-        ensure!(
+    match kind {
+        CopyKind::Required => ensure!(
             ctx.options.forward.is_none() && ctx.options.reverse.is_none(),
             "conversion rules are not used for required columns"
-        );
-    } else {
-        ensure!(
+        ),
+        CopyKind::Convert => ensure!(
             ctx.options.populate.is_none(),
             "populate is not used for conversions"
-        );
+        ),
     }
     let current = table(&ctx.migration.current_schema.tables, name)?;
     let target = table(&ctx.migration.target_schema.tables, name)?;
@@ -257,11 +344,7 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
         "copy does not support generated columns"
     );
     let relation = q(&name.schema, &name.name);
-    let short = ctx
-        .version
-        .strip_prefix("pgmold_v_")
-        .unwrap_or(ctx.version)
-        .to_owned();
+    let short = ctx.version.strip_prefix("pgmold_v_").unwrap_or(ctx.version);
     let shadow = format!("pgmold_{short}_value");
     let marker = format!("pgmold_{short}_copied");
     let trigger = format!("pgmold_{short}_sync");
@@ -272,115 +355,68 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
         "copy column name already exists"
     );
     let mut result = Plan {
-        kind: if *required { "required" } else { "convert" }.into(),
+        kind: match kind {
+            CopyKind::Required => Kind::Required,
+            CopyKind::Convert => Kind::Convert,
+        },
         schema: name.schema.clone(),
         table: name.name.clone(),
-        rollback_until: if *required { "ready" } else { "complete" }.into(),
+        rollback_until: match kind {
+            CopyKind::Required => RollbackUntil::Ready,
+            CopyKind::Convert => RollbackUntil::Complete,
+        },
         ..Default::default()
     };
-    let value_column = if *required {
-        column.clone()
-    } else {
-        shadow.clone()
+    let value_column = match kind {
+        CopyKind::Required => column.clone(),
+        CopyKind::Convert => shadow.clone(),
     };
     let mut added = desired.clone();
     added.name = value_column.clone();
     if let Some(default) = &desired.default {
-        check_expression(ctx.db, default, &column_type_sql(name, &added)?)
+        check_expression(ctx.db, default, &column_type_sql(&added))
             .await
             .context("invalid target default")?;
     }
     result.internal_columns.push(marker.clone());
-    if !*required {
+    if *kind == CopyKind::Convert {
         result.internal_columns.push(shadow.clone());
     }
     result.internal_triggers.push(trigger.clone());
-    let (body, validation) = if *required {
-        let populate = expression(ctx.options.populate.as_ref(), "populate", None)?;
-        let type_sql = column_type_sql(name, &added)?;
-        check_expression(ctx.db, &populate, &type_sql).await?;
-        let body = format!("IF NEW.{v} IS NULL THEN NEW.{v} := ({populate}); END IF; IF NEW.{v} IS NULL THEN RAISE EXCEPTION 'population produced NULL'; END IF; NEW.{m} := true; RETURN NEW;", v=qi(column), m=qi(&marker));
-        result.details.push(format!(
-            "populate {column} using {populate}; validation: NOT NULL; rollback before ready"
-        ));
-        let validation = format!("NOT {} OR {} IS NULL", qi(&marker), qi(column));
-        (body, validation)
-    } else {
-        let old = current
-            .columns
-            .get(column)
-            .context("source column missing")?;
-        ensure!(
-            old.data_type == PgType::Text && desired.data_type == PgType::Uuid,
-            "only text to uuid conversion is supported"
-        );
-        ensure!(
-            old.generated.is_none(),
-            "copy does not support generated columns"
-        );
-        ensure!(
-            old.nullable == desired.nullable,
-            "convert nullability separately"
-        );
-        ensure!(
-            old.default.is_none(),
-            "conversion of a column with a default is unsupported"
-        );
-        let f = expression(
-            ctx.options.forward.as_ref(),
-            "forward",
-            Some(&format!("NEW.{}", qi(column))),
-        )?;
-        let r = expression(
-            ctx.options.reverse.as_ref(),
-            "reverse",
-            Some(&format!("NEW.{}", qi(&shadow))),
-        )?;
-        result.changed_columns.push(column.clone());
-        let a = qi(column);
-        let b = qi(&shadow);
-        let m = qi(&marker);
-        let body = format!("IF TG_OP = 'INSERT' THEN IF NEW.{a} IS NULL AND NEW.{b} IS NOT NULL THEN NEW.{a} := ({r}); ELSIF NEW.{b} IS NULL THEN NEW.{b} := ({f}); END IF; ELSIF NEW.{a} IS DISTINCT FROM OLD.{a} AND NEW.{b} IS DISTINCT FROM OLD.{b} THEN NULL; ELSIF NEW.{a} IS DISTINCT FROM OLD.{a} THEN NEW.{b} := ({f}); ELSIF NEW.{b} IS DISTINCT FROM OLD.{b} THEN NEW.{a} := ({r}); ELSIF NOT OLD.{m} THEN NEW.{b} := ({f}); END IF; IF NEW.{a} IS DISTINCT FROM ({r}) OR NEW.{b} IS DISTINCT FROM ({f}) THEN RAISE EXCEPTION 'conversion does not round trip'; END IF; NEW.{m} := true; RETURN NEW;");
-        result.details.push(format!("{}: text -> uuid; forward {}; reverse {}; validate both directions; rollback before complete", column, ctx.options.forward.as_ref().unwrap(), ctx.options.reverse.as_ref().unwrap()));
-        let validation = format!(
-            "NOT t.{m} OR t.{a} IS DISTINCT FROM t.{b}::text OR t.{b} IS DISTINCT FROM t.{a}::uuid"
-        );
-        (body, validation)
+    let rule = match kind {
+        CopyKind::Required => {
+            required_rule(
+                ctx.db,
+                ctx.options.populate.as_ref(),
+                &mut result,
+                column,
+                &added,
+                &marker,
+            )
+            .await?
+        }
+        CopyKind::Convert => conversion_rule(
+            ctx,
+            &mut result,
+            current,
+            &desired,
+            column,
+            &shadow,
+            &marker,
+        )?,
     };
-    let handler = if *required {
-        ""
-    } else {
-        " EXCEPTION WHEN data_exception THEN RAISE EXCEPTION USING ERRCODE = '22000', MESSAGE = 'conversion failed';"
-    };
-    let body = lit(&format!("BEGIN {body}{handler} END;"));
+    let body = lit(&format!("BEGIN {}{} END;", rule.body, rule.handler));
     result.install.push(format!(
         "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS {body}"
     ));
     result.install.push(format!(
         "{}, ADD COLUMN {} boolean NOT NULL DEFAULT false",
-        add_column(name, &added).trim_end_matches(';'),
+        add_column(name, added).trim_end_matches(';'),
         qi(&marker)
     ));
     result.install.push(format!("CREATE TRIGGER {} BEFORE INSERT OR UPDATE ON {relation} FOR EACH ROW EXECUTE FUNCTION {function}()", qi(&trigger)));
-    if !*required {
-        let acl = sqlx::query("SELECT CASE WHEN x.grantee = 0 THEN NULL ELSE r.rolname::text END AS grantee, x.privilege_type::text AS privilege, x.is_grantable, x.grantor = current_user::pg_catalog.regrole AS own_grant FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x LEFT JOIN pg_catalog.pg_roles r ON r.oid=x.grantee WHERE a.attrelid=$1::pg_catalog.regclass AND a.attname=$2")
-            .bind(&relation).bind(column).fetch_all(&mut *ctx.db).await?;
-        for grant in acl {
-            let role: Option<String> = grant.try_get("grantee")?;
-            let privilege: String = grant.try_get("privilege")?;
-            let grantable: bool = grant.try_get("is_grantable")?;
-            let own_grant: bool = grant.try_get("own_grant")?;
-            ensure!(
-                own_grant,
-                "copy cannot preserve column grants made by another grantor"
-            );
-            result.install.push(format!(
-                "GRANT {privilege} ({}) ON TABLE {relation} TO {}{}",
-                qi(&shadow),
-                role.as_deref().map(qi).unwrap_or_else(|| "PUBLIC".into()),
-                if grantable { " WITH GRANT OPTION" } else { "" }
-            ));
-        }
+    if *kind == CopyKind::Convert {
+        copy_grants(ctx.db, &mut result, &relation, column, &shadow).await?;
     }
     if !desired.nullable {
         result.install.push(format!(
@@ -395,7 +431,7 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
         ));
     }
     result.batch = Some(batch_sql(&relation, &key, &marker, ctx.options.batch_size));
-    let validation = lit(&format!("BEGIN IF EXISTS (SELECT 1 FROM {relation} AS t WHERE {validation}) THEN RAISE EXCEPTION 'copy validation failed'; END IF; END;"));
+    let validation = lit(&format!("BEGIN IF EXISTS (SELECT 1 FROM {relation} AS t WHERE {}) THEN RAISE EXCEPTION 'copy validation failed'; END IF; END;", rule.validation));
     result.validate.push(format!("DO {validation}"));
     let mut columns = Vec::new();
     let order = if target.column_order.is_empty() {
@@ -405,7 +441,7 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
     };
     for col in order {
         columns.push((
-            if !*required && col == *column {
+            if *kind == CopyKind::Convert && col == *column {
                 shadow.clone()
             } else {
                 col.clone()
@@ -413,7 +449,7 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
             col,
         ));
     }
-    let views = rename::views(
+    let views = views::plan(
         ctx,
         name,
         &name.name,
@@ -424,105 +460,23 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
     result.version_schemas = views.schemas;
     result.expose = views.expose;
     let drop_views = views.cleanup;
-    if *required {
-        if let Some(default) = &desired.default {
-            result.expose.push(format!(
-                "ALTER TABLE {relation} ALTER COLUMN {} SET DEFAULT {default}",
-                qi(column)
-            ));
+    match kind {
+        CopyKind::Required => {
+            complete_required(&mut result, &relation, column, &constraint, &desired)
         }
-        result.complete.push(format!(
-            "ALTER TABLE {relation} ALTER COLUMN {} SET NOT NULL",
-            qi(column)
-        ));
-        result.complete.push(format!(
-            "ALTER TABLE {relation} DROP CONSTRAINT {}",
-            qi(&constraint)
-        ));
-    } else {
-        let dependent_indexes: Vec<String> = sqlx::query_scalar("SELECT DISTINCT c.relname::text FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid JOIN pg_catalog.pg_class c ON c.oid=d.objid AND c.relkind='i' WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid=$1::pg_catalog.regclass AND a.attname=$2")
-            .bind(&relation).bind(column).fetch_all(&mut *ctx.db).await?;
-        for dependent in &dependent_indexes {
-            ensure!(
-                current
-                    .indexes
-                    .iter()
-                    .any(|i| &i.name == dependent && i.columns.iter().any(|c| c == column)),
-                "copy does not support expression or predicate index dependencies"
-            );
-        }
-        let mut replacements = Vec::new();
-        for old_index in &current.indexes {
-            if !old_index.columns.iter().any(|c| c == column) {
-                continue;
-            }
-            ensure!(
-                !old_index.is_constraint
-                    && old_index.predicate.is_none()
-                    && old_index
-                        .columns
-                        .iter()
-                        .all(|c| current.columns.contains_key(c)),
-                "copy supports only simple non-constraint indexes"
-            );
-            let target_index = target
-                .indexes
-                .iter()
-                .find(|i| i.name == old_index.name)
-                .context("index changed during conversion")?;
-            ensure!(target_index == old_index, "index changed during conversion");
-            index::verify_simple(ctx.db, name, old_index).await?;
-            let mut replacement = old_index.clone();
-            replacement.name = format!("pgmold_{}_idx_{}", short, replacements.len());
-            let available: bool = sqlx::query_scalar("SELECT pg_catalog.to_regclass($1) IS NULL")
-                .bind(q(&name.schema, &replacement.name))
-                .fetch_one(&mut *ctx.db)
-                .await?;
-            ensure!(available, "replacement index name already exists");
-            replacement.columns = replacement
-                .columns
-                .iter()
-                .map(|c| {
-                    if c == column {
-                        shadow.clone()
-                    } else {
-                        c.clone()
-                    }
-                })
-                .collect();
-            result.indexes.push(index::build(name, &replacement)?);
-            replacements.push((replacement.name, old_index.name.clone()));
-        }
-        result
-            .complete
-            .push(format!("ALTER TABLE {relation} DROP COLUMN {}", qi(column)));
-        result.complete.push(format!(
-            "ALTER TABLE {relation} RENAME COLUMN {} TO {}",
-            qi(&shadow),
-            qi(column)
-        ));
-        for (new, old) in replacements {
-            result.complete.push(format!(
-                "ALTER INDEX {} RENAME TO {}",
-                q(&name.schema, &new),
-                qi(&old)
-            ));
-        }
-        if !desired.nullable {
-            result.complete.push(format!(
-                "ALTER TABLE {relation} ALTER COLUMN {} SET NOT NULL",
-                qi(column)
-            ));
-            result.complete.push(format!(
-                "ALTER TABLE {relation} DROP CONSTRAINT {}",
-                qi(&constraint)
-            ));
-        }
-        if let Some(default) = &desired.default {
-            result.complete.push(format!(
-                "ALTER TABLE {relation} ALTER COLUMN {} SET DEFAULT {default}",
-                qi(column)
-            ));
+        CopyKind::Convert => {
+            let current = table(&ctx.migration.current_schema.tables, name)?;
+            let target = table(&ctx.migration.target_schema.tables, name)?;
+            let conversion = Conversion {
+                name,
+                current,
+                target,
+                desired: &desired,
+                shadow: &shadow,
+                constraint: &constraint,
+                short,
+            };
+            complete_conversion(ctx.db, &mut result, conversion).await?;
         }
     }
     if let Some(comment) = &desired.comment {
@@ -561,14 +515,164 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
     Ok(result)
 }
 
-fn column_type_sql(table: &QualifiedName, column: &Column) -> Result<String> {
-    let sql = add_column(table, column);
-    let marker = format!(
-        "ADD COLUMN {} ",
-        crate::pg::sqlgen::quote_ident(&column.name)
-    );
-    let (_, ty) = sql
-        .split_once(&marker)
-        .context("cannot determine column type")?;
-    Ok(ty.trim().trim_end_matches(';').to_owned())
+async fn copy_grants(
+    db: &mut sqlx::PgConnection,
+    result: &mut Plan,
+    relation: &str,
+    column: &str,
+    shadow: &str,
+) -> Result<()> {
+    let acl = sqlx::query("SELECT CASE WHEN x.grantee = 0 THEN NULL ELSE r.rolname::text END AS grantee, x.privilege_type::text AS privilege, x.is_grantable, x.grantor = current_user::pg_catalog.regrole AS own_grant FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x LEFT JOIN pg_catalog.pg_roles r ON r.oid=x.grantee WHERE a.attrelid=$1::pg_catalog.regclass AND a.attname=$2")
+        .bind(relation).bind(column).fetch_all(db).await?;
+    for grant in acl {
+        let role: Option<String> = grant.try_get("grantee")?;
+        let privilege: String = grant.try_get("privilege")?;
+        let grantable: bool = grant.try_get("is_grantable")?;
+        let own_grant: bool = grant.try_get("own_grant")?;
+        ensure!(
+            own_grant,
+            "copy cannot preserve column grants made by another grantor"
+        );
+        result.install.push(format!(
+            "GRANT {privilege} ({}) ON TABLE {relation} TO {}{}",
+            qi(shadow),
+            role.as_deref().map(qi).unwrap_or_else(|| "PUBLIC".into()),
+            if grantable { " WITH GRANT OPTION" } else { "" }
+        ));
+    }
+    Ok(())
+}
+
+fn complete_required(
+    result: &mut Plan,
+    relation: &str,
+    column: &str,
+    constraint: &str,
+    desired: &Column,
+) {
+    if let Some(default) = &desired.default {
+        result.expose.push(format!(
+            "ALTER TABLE {relation} ALTER COLUMN {} SET DEFAULT {default}",
+            qi(column)
+        ));
+    }
+    result.complete.push(format!(
+        "ALTER TABLE {relation} ALTER COLUMN {} SET NOT NULL",
+        qi(column)
+    ));
+    result.complete.push(format!(
+        "ALTER TABLE {relation} DROP CONSTRAINT {}",
+        qi(constraint)
+    ));
+}
+
+struct Conversion<'a> {
+    name: &'a QualifiedName,
+    current: &'a Table,
+    target: &'a Table,
+    desired: &'a Column,
+    shadow: &'a str,
+    constraint: &'a str,
+    short: &'a str,
+}
+
+async fn complete_conversion(
+    db: &mut sqlx::PgConnection,
+    result: &mut Plan,
+    conversion: Conversion<'_>,
+) -> Result<()> {
+    let Conversion {
+        name,
+        current,
+        target,
+        desired,
+        shadow,
+        constraint,
+        short,
+    } = conversion;
+    let column = desired.name.as_str();
+    let relation = q(&name.schema, &name.name);
+    let dependent_indexes: Vec<String> = sqlx::query_scalar("SELECT DISTINCT c.relname::text FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid JOIN pg_catalog.pg_class c ON c.oid=d.objid AND c.relkind='i' WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass AND d.refobjid=$1::pg_catalog.regclass AND a.attname=$2")
+        .bind(&relation).bind(column).fetch_all(&mut *db).await?;
+    for dependent in &dependent_indexes {
+        ensure!(
+            current
+                .indexes
+                .iter()
+                .any(|i| &i.name == dependent && i.columns.iter().any(|c| c == column)),
+            "copy does not support expression or predicate index dependencies"
+        );
+    }
+    let mut replacements = Vec::new();
+    for old_index in &current.indexes {
+        if !old_index.columns.iter().any(|c| c == column) {
+            continue;
+        }
+        ensure!(
+            !old_index.is_constraint
+                && old_index.predicate.is_none()
+                && old_index
+                    .columns
+                    .iter()
+                    .all(|c| current.columns.contains_key(c)),
+            "copy supports only simple non-constraint indexes"
+        );
+        let target_index = target
+            .indexes
+            .iter()
+            .find(|i| i.name == old_index.name)
+            .context("index changed during conversion")?;
+        ensure!(target_index == old_index, "index changed during conversion");
+        index::verify_simple(db, name, old_index).await?;
+        let mut replacement = old_index.clone();
+        replacement.name = format!("pgmold_{}_idx_{}", short, replacements.len());
+        let available: bool = sqlx::query_scalar("SELECT pg_catalog.to_regclass($1) IS NULL")
+            .bind(q(&name.schema, &replacement.name))
+            .fetch_one(&mut *db)
+            .await?;
+        ensure!(available, "replacement index name already exists");
+        for key in &mut replacement.columns {
+            if key == column {
+                shadow.clone_into(key);
+            }
+        }
+        result.indexes.push(index::build(name, &replacement)?);
+        replacements.push((replacement.name, old_index.name.clone()));
+    }
+    result
+        .complete
+        .push(format!("ALTER TABLE {relation} DROP COLUMN {}", qi(column)));
+    result.complete.push(format!(
+        "ALTER TABLE {relation} RENAME COLUMN {} TO {}",
+        qi(shadow),
+        qi(column)
+    ));
+    for (new, old) in replacements {
+        result.complete.push(format!(
+            "ALTER INDEX {} RENAME TO {}",
+            q(&name.schema, &new),
+            qi(&old)
+        ));
+    }
+    if !desired.nullable {
+        result.complete.push(format!(
+            "ALTER TABLE {relation} ALTER COLUMN {} SET NOT NULL",
+            qi(column)
+        ));
+        result.complete.push(format!(
+            "ALTER TABLE {relation} DROP CONSTRAINT {}",
+            qi(constraint)
+        ));
+    }
+    if let Some(default) = &desired.default {
+        result.complete.push(format!(
+            "ALTER TABLE {relation} ALTER COLUMN {} SET DEFAULT {default}",
+            qi(column)
+        ));
+    }
+    Ok(())
+}
+
+fn column_type_sql(column: &Column) -> String {
+    crate::pg::sqlgen::format_pg_type(&column.data_type)
 }

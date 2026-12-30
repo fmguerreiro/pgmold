@@ -51,7 +51,7 @@ pgmold plan -s sql:baseline.sql
 
 For [renames](https://pgmold.dev/docs/reference/limitations/#renames-must-be-declared), pass the same `--rename` flag to both `plan` and `apply`. After reviewing the plan, run `pgmold apply -s sql:baseline.sql` to apply the changes in a transaction.
 
-For supported changes that must run while application versions overlap, pgmold also offers opt-in [online migrations](https://pgmold.dev/docs/reference/cli/#pgmold-online). They require PostgreSQL 15 or later and an application deployment that drains and reconnects clients at the indicated handoffs.
+For column renames that must run while application versions overlap, pgmold also offers opt-in [online migrations](https://pgmold.dev/docs/reference/cli/#pgmold-online). They require PostgreSQL 15 or later and an application deployment that drains and reconnects clients at the indicated handoffs. Other online change families require a build with the nondefault `experimental-online` Cargo feature.
 
 ## Documentation
 

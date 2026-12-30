@@ -41,7 +41,7 @@ jobs:
           python-version: '3.12'
       - name: Install workload dependency
         run: python3 -m pip install asyncpg==0.31.0
-      - name: Build pgmold
+      - name: Build default pgmold
         if: ${{ !inputs.use-release-artifact }}
         run: cargo build --locked --release
       - uses: actions/download-artifact@v4
@@ -74,15 +74,29 @@ jobs:
           done
           echo "PostgreSQL did not become ready after $attempt attempts" >&2
           exit 1
+      - name: Exercise column renames with the default binary
+        run: |
+          docker exec "$CONTAINER_NAME" createdb -U postgres -T template0 pgmold_rename
+          export PGMOLD_DATABASE_URL="${PGMOLD_DATABASE_URL%/*}/pgmold_rename"
+          PGMOLD_BIN="$PWD/target/release/pgmold" bash tests/online/lifecycle.sh
+      - name: Build experimental operations for the mixed workload
+        if: ${{ !inputs.use-release-artifact }}
+        run: cargo build --locked --release --features experimental-online
       - name: Run workload
         env:
           PGMOLD_METRICS_SSH: local
+          USE_RELEASE_ARTIFACT: ${{ inputs.use-release-artifact }}
         run: |
+          workload_args=()
+          if [[ "$USE_RELEASE_ARTIFACT" == true ]]; then
+            workload_args+=(--through column-rename)
+          fi
           mkdir -p online-workload-reports
           python3 tests/online/load/run.py --tier "$TIER" \
             --pgmold ./target/release/pgmold \
             --output online-workload-reports/report.json \
-            --restart-command "docker restart $CONTAINER_NAME"
+            --restart-command "docker restart $CONTAINER_NAME" \
+            "${workload_args[@]}"
       - name: Upload workload reports
         if: always()
         uses: actions/upload-artifact@v4

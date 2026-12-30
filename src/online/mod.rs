@@ -5,6 +5,7 @@ mod execute;
 mod index;
 mod rename;
 mod state;
+mod views;
 
 use crate::diff::{MigrationOp, Rename};
 use crate::filter::{filter_by_target_schemas, Filter};
@@ -12,11 +13,12 @@ use crate::pg::connection::PgConnection;
 use crate::plan::{compute_migration_plan, MigrationPlan, PlanOptions};
 use crate::provider::load_schema_from_sources;
 use anyhow::{bail, ensure, Context as _, Result};
+use index::IndexStep;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection as Session;
-use state::State;
+use state::{Phase, State};
 
 pub(crate) use catalog::exclude_internal;
 pub use execute::action;
@@ -40,9 +42,39 @@ struct Context<'a> {
     version: &'a str,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    #[default]
+    Rename,
+    TableRename,
+    Required,
+    Convert,
+    Index,
+    Constraint,
+}
+
+impl Kind {
+    fn family(self) -> Self {
+        match self {
+            Self::TableRename => Self::Rename,
+            other => other,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RollbackUntil {
+    #[default]
+    Start,
+    Ready,
+    Complete,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Plan {
-    kind: String,
+    kind: Kind,
     schema: String,
     table: String,
     search_path: Option<String>,
@@ -55,7 +87,7 @@ struct Plan {
     complete: Vec<String>,
     rollback: Vec<String>,
     cleanup: Vec<String>,
-    rollback_until: String,
+    rollback_until: RollbackUntil,
     details: Vec<String>,
     changed_columns: Vec<String>,
     internal_columns: Vec<String>,
@@ -63,15 +95,17 @@ struct Plan {
     internal_constraints: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct IndexStep {
-    schema: String,
-    table: String,
-    name: String,
-    create: Option<String>,
-    drop_sql: String,
-    oid: Option<i64>,
-    definition: String,
+impl Plan {
+    fn preview(&self) -> Value {
+        json!({
+            "kind": self.kind.family(), "schema": self.schema, "table": self.table,
+            "search_path": self.search_path, "rollback_until": self.rollback_until,
+            "details": self.details, "install": self.install, "batch": self.batch,
+            "indexes": self.indexes.iter().map(IndexStep::preview).collect::<Vec<_>>(),
+            "validate": self.validate, "expose": self.expose, "complete": self.complete,
+            "rollback": self.rollback, "cleanup": self.cleanup,
+        })
+    }
 }
 
 fn qi(name: &str) -> String {
@@ -94,6 +128,15 @@ async fn classify(ctx: &mut Context<'_>) -> Result<(Plan, i64)> {
         "stale rename: {:?}",
         ctx.migration.rename_warnings
     );
+    ensure!(
+        cfg!(feature = "experimental-online")
+            || (ops.iter().any(|op| matches!(op, RenameColumn { .. }))
+                && !ops.iter().any(|op| matches!(op, RenameTable { .. }))),
+        "only online column renames are enabled; other changes require experimental-online"
+    );
+    if !opts.roles.is_empty() {
+        views::check_defaults(ctx.db).await?;
+    }
     let rename = ops
         .iter()
         .any(|op| matches!(op, RenameColumn { .. } | RenameTable { .. }));
@@ -230,7 +273,7 @@ pub async fn preview(
     }
     .compile(connection, &mut db)
     .await?;
-    Ok(serde_json::to_value(state.plan)?)
+    Ok(state.plan.preview())
 }
 
 pub async fn start(
@@ -244,6 +287,7 @@ pub async fn start(
     state::configure(&mut db, &options).await?;
     let prior = state::load(&mut db).await?;
     let mut state = if let Some(current) = prior.filter(|s| s.active()) {
+        current.ensure_supported()?;
         let target = filter_by_target_schemas(&load_schema_from_sources(sources)?, schemas);
         ensure!(
             current.key == identity(&target.fingerprint(), schemas, &renames, &options)?,
@@ -252,7 +296,7 @@ pub async fn start(
         );
         current.check_catalog(&mut db).await?;
         ensure!(
-            current.phase != "rolling_back",
+            current.phase != Phase::RollingBack,
             "rollback in progress; retry rollback"
         );
         current

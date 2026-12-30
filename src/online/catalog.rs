@@ -1,5 +1,5 @@
 use super::{
-    state::{self, State},
+    state::{self, Phase, State},
     Session,
 };
 use crate::model::{qualified_name, Schema};
@@ -23,9 +23,9 @@ impl State {
 
     pub async fn snapshot(&self, db: &mut Session) -> Result<String> {
         // A concurrent build may commit before its checkpoint; verify its name in index::run.
-        let pending = match self.phase.as_str() {
-            "indexing" => self.plan.indexes.get(self.cursor),
-            "rolling_back" => self
+        let pending = match self.phase {
+            Phase::Indexing => self.plan.indexes.get(self.cursor),
+            Phase::RollingBack => self
                 .cursor
                 .checked_sub(1)
                 .and_then(|i| self.plan.indexes.get(i)),
@@ -43,7 +43,7 @@ impl State {
     }
 
     pub async fn check_roles(&self, db: &mut Session) -> Result<()> {
-        super::rename::check_roles(db, &self.options.roles, &self.plan.schema).await
+        super::views::check_roles(db, &self.options.roles, &self.plan.schema).await
     }
 
     pub async fn check_catalog(&self, db: &mut Session) -> Result<()> {
@@ -59,7 +59,7 @@ impl State {
         schema
             .views
             .retain(|_, v| !plan.version_schemas.contains(&v.schema));
-        if self.phase == "completed" {
+        if self.phase == Phase::Completed {
             return;
         }
         if let Some(t) = schema
@@ -77,7 +77,7 @@ impl State {
                     .indexes
                     .iter()
                     .take(self.cursor)
-                    .any(|s| s.create.is_some() && s.name == i.name)
+                    .any(|s| s.is_build() && s.name == i.name)
             });
         }
         schema.triggers.retain(|_, t| {

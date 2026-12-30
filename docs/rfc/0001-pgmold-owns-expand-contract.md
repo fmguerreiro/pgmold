@@ -9,7 +9,7 @@
 
 pgmold plans and executes supported online migrations itself. It owns the migration state, lock, transient objects and recovery; deployment automation owns the application rollout and verifies that clients have drained at each handoff. Online execution is opt-in. Projects that do not use it keep their ordinary planning and apply workflow without new metadata or deployment steps.
 
-The shared declarative diff and explicit rename declarations drive both preview and execution. Each online migration covers one supported operation family on one ordinary, unpartitioned, non-inherited table. Unsupported changes or dependencies are rejected before mutation rather than silently falling back to ordinary DDL. Operators review the preview and run as trusted database operators. SQL expressions supplied for copying are trusted input.
+The shared declarative diff and explicit rename declarations drive both preview and execution. Each online migration covers one supported operation family on one ordinary, unpartitioned, non-inherited table. Default builds support column renames; other families require the nondefault `experimental-online` Cargo feature. Unsupported changes or dependencies are rejected before mutation rather than silently falling back to ordinary DDL. Operators review the preview, which omits internal metadata, and run as trusted database operators. SQL expressions supplied for copying are trusted input.
 
 ## Why native execution
 
@@ -25,7 +25,7 @@ After old clients and their pools have drained, completion renames the physical 
 
 ## Execution and recovery
 
-pgmold stores its migration state and executable plan in its owned `_pgmold` metadata schema, and records durable phase and progress checkpoints. A session-level lock serializes cooperating online and ordinary apply commands; it cannot stop older binaries or arbitrary external DDL. Catalog changes and name collisions cause a stop rather than adoption of unknown objects. The operator must inspect status and resolve the cause before retrying; never manually edit metadata or blindly remove an object that may belong to someone else.
+pgmold stores its migration state and executable plan in its owned `_pgmold` metadata schema, and records durable phase and progress checkpoints. Finish existing pre-release migrations before updating to a build with the new state format. A session-level lock serializes cooperating online and ordinary apply commands; it cannot stop older binaries or arbitrary external DDL. Catalog changes and name collisions cause a stop rather than adoption of unknown objects. The operator must inspect status and resolve the cause before retrying; never manually edit metadata or blindly remove an object that may belong to someone else.
 
 A start installs the necessary objects and advances copying, concurrent index work and validation to `ready`. On interruption, inspect `pgmold online status --json`, use its migration ID, and resume. A repeated action after its successful durable transition is safe; a stale ID or a conflicting phase is rejected. Index builds can leave an invalid index after interruption: inspect it and remove it manually only after establishing ownership, then resume. A failed validation requires repairing the data or choosing an allowed rollback.
 

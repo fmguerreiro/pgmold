@@ -207,22 +207,27 @@ impl FilterArgs {
 #[derive(Args)]
 struct OnlineOptions {
     /// Forward conversion expression
-    #[arg(long)]
+    #[cfg_attr(feature = "experimental-online", arg(long))]
+    #[cfg_attr(not(feature = "experimental-online"), arg(skip))]
     forward: Option<String>,
     /// Reverse conversion expression
-    #[arg(long)]
+    #[cfg_attr(feature = "experimental-online", arg(long))]
+    #[cfg_attr(not(feature = "experimental-online"), arg(skip))]
     reverse_expression: Option<String>,
     /// Expression used to populate a required column
-    #[arg(long)]
+    #[cfg_attr(feature = "experimental-online", arg(long))]
+    #[cfg_attr(not(feature = "experimental-online"), arg(skip))]
     populate: Option<String>,
     /// Application role granted access to the versioned view
     #[arg(long)]
     role: Vec<String>,
     /// Maximum rows per backfill batch
-    #[arg(long)]
+    #[cfg_attr(feature = "experimental-online", arg(long))]
+    #[cfg_attr(not(feature = "experimental-online"), arg(skip))]
     batch_size: Option<i64>,
     /// Minimum delay after each committed backfill batch in milliseconds
-    #[arg(long)]
+    #[cfg_attr(feature = "experimental-online", arg(long))]
+    #[cfg_attr(not(feature = "experimental-online"), arg(skip))]
     batch_delay_ms: Option<u64>,
     /// Lock timeout in milliseconds
     #[arg(long)]
@@ -231,13 +236,13 @@ struct OnlineOptions {
 
 impl OnlineOptions {
     fn supplied(&self) -> bool {
-        self.forward.is_some()
+        !self.role.is_empty()
+            || self.lock_timeout_ms.is_some()
+            || self.forward.is_some()
             || self.reverse_expression.is_some()
             || self.populate.is_some()
-            || !self.role.is_empty()
             || self.batch_size.is_some()
             || self.batch_delay_ms.is_some()
-            || self.lock_timeout_ms.is_some()
     }
 
     fn into_options(self) -> online::Options {
@@ -585,6 +590,7 @@ fn online_result(result: Result<serde_json::Value>, json: bool) -> Result<()> {
                 for key in [
                     "id",
                     "phase",
+                    "error",
                     "search_path",
                     "next",
                     "rows",

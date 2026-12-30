@@ -101,7 +101,9 @@ sql -c 'INSERT INTO public.lifecycle_orders VALUES (1, 10)' >/dev/null
 before=$(sql -c "SELECT count(*) FROM pg_namespace WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema'")
 status >"$work/idle.json"
 "$PGMOLD_BIN" plan --zero-downtime --json -s "sql:$work/new.sql" --rename public.lifecycle_orders.entity_id:supplier_id --role "$role" >"$work/preview.json"
-jq -e '.' "$work/preview.json" >/dev/null
+jq -e '.kind == "rename" and (.complete | length > 0) and
+    (has("internal_columns") or has("internal_constraints") or has("internal_triggers") or
+     has("changed_columns") or has("version_schemas") | not)' "$work/preview.json" >/dev/null
 assert_sql "SELECT count(*) FROM pg_namespace WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema'" "$before"
 
 block_table
@@ -183,10 +185,12 @@ assert_sql "SELECT count(*) FROM pg_attribute WHERE attrelid='public.lifecycle_o
 start >"$work/restarted.json"
 id=$(jq -er '.id' "$work/restarted.json")
 
+for unsupported in 1 999; do
+    sql -c "UPDATE _pgmold.migration SET format=$unsupported"
+    expect_fail status
+    expect_fail action complete "$id" --drained
+done
 sql -c 'UPDATE _pgmold.migration SET format=2'
-expect_fail status
-expect_fail action complete "$id" --drained
-sql -c 'UPDATE _pgmold.migration SET format=1'
 sql -c 'ALTER TABLE lifecycle_orders ADD COLUMN unexpected integer'
 expect_fail start
 expect_fail action complete "$id" --drained

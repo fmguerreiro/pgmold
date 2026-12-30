@@ -1,4 +1,4 @@
-use super::{Options, Plan, Session};
+use super::{Kind, Options, Plan, RollbackUntil, Session};
 use crate::pg::connection::PgConnection;
 use crate::util::{self, SchemaError};
 use anyhow::{ensure, Context, Result};
@@ -8,13 +8,49 @@ use sqlx::{Executor, Postgres, Transaction};
 
 const LOCK: i64 = 0x70676d6f6c64;
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Phase {
+    Planned,
+    Copying,
+    Indexing,
+    Validating,
+    Ready,
+    Completed,
+    RollingBack,
+    RolledBack,
+    Cleaned,
+}
+
+impl Phase {
+    pub fn visible(self) -> bool {
+        matches!(self, Self::Ready | Self::Completed)
+    }
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Planned => "planned",
+            Self::Copying => "copying",
+            Self::Indexing => "indexing",
+            Self::Validating => "validating",
+            Self::Ready => "ready",
+            Self::Completed => "completed",
+            Self::RollingBack => "rolling_back",
+            Self::RolledBack => "rolled_back",
+            Self::Cleaned => "cleaned",
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct State {
     pub id: String,
     pub key: String,
     pub source: String,
     pub target: String,
-    pub phase: String,
+    pub phase: Phase,
     pub rows: u64,
     pub last_key: Option<String>,
     pub cursor: usize,
@@ -40,7 +76,7 @@ impl State {
             source,
             target,
             id: String::new(),
-            phase: String::new(),
+            phase: Phase::Planned,
             rows: 0,
             last_key: None,
             cursor: 0,
@@ -50,39 +86,47 @@ impl State {
     }
 
     pub fn active(&self) -> bool {
-        !matches!(self.phase.as_str(), "cleaned" | "rolled_back")
+        !matches!(self.phase, Phase::Cleaned | Phase::RolledBack)
+    }
+
+    pub fn ensure_supported(&self) -> Result<()> {
+        ensure!(
+            cfg!(feature = "experimental-online") || self.plan.kind == Kind::Rename,
+            "migration {} requires a build with experimental-online",
+            self.id
+        );
+        Ok(())
     }
 
     pub fn can_rollback(&self) -> bool {
         self.active()
-            && self.phase != "completed"
-            && match self.plan.rollback_until.as_str() {
-                "complete" => true,
-                "ready" => self.phase != "ready",
-                _ => false,
+            && self.phase != Phase::Completed
+            && match self.plan.rollback_until {
+                RollbackUntil::Complete => true,
+                RollbackUntil::Ready => self.phase != Phase::Ready,
+                RollbackUntil::Start => false,
             }
     }
 
     pub fn report(&self) -> Value {
-        let mut next = match self.phase.as_str() {
-            "ready" => vec!["complete"],
-            "completed" => vec!["cleanup"],
-            "rolling_back" => vec![],
-            "rolled_back" | "cleaned" => vec!["start"],
-            _ => vec!["resume"],
+        let mut next = match self.phase {
+            Phase::Ready => vec!["complete"],
+            Phase::Completed => vec!["cleanup"],
+            Phase::RollingBack => vec![],
+            Phase::RolledBack | Phase::Cleaned => vec!["start"],
+            Phase::Planned | Phase::Copying | Phase::Indexing | Phase::Validating => vec!["resume"],
         };
         if self.can_rollback() {
             next.push("rollback");
         }
-        let visible = matches!(self.phase.as_str(), "ready" | "completed");
         json!({"id":self.id,"phase":self.phase,"next":next,"rows":self.rows,
-            "indexes_done":self.cursor,"kind":self.plan.kind,"source":self.source,"target":self.target,
-            "search_path":if visible { self.plan.search_path.as_ref() } else { None },
+            "indexes_done":self.cursor,"kind":self.plan.kind.family(),"source":self.source,"target":self.target,
+            "search_path":if self.phase.visible() { self.plan.search_path.as_ref() } else { None },
             "rollback_until":self.plan.rollback_until})
     }
 
     pub async fn save(&self, db: &mut Session) -> Result<()> {
-        sqlx::query("INSERT INTO _pgmold.migration(singleton,format,state) VALUES(true,1,$1::jsonb) ON CONFLICT(singleton) DO UPDATE SET state=excluded.state")
+        sqlx::query("INSERT INTO _pgmold.migration(singleton,format,state) VALUES(true,2,$1::jsonb) ON CONFLICT(singleton) DO UPDATE SET format=excluded.format, state=excluded.state")
             .bind(serde_json::to_string(self)?).execute(db).await?;
         Ok(())
     }
@@ -155,12 +199,23 @@ pub(super) async fn load_state(db: &mut Session, ordinary: bool) -> Result<Optio
             anyhow::bail!("unrecognized or inaccessible _pgmold schema; use the migration owner")
         }
     }
-    let (format, text): (i32, String) =
-        sqlx::query_as("SELECT format,state::text FROM _pgmold.migration WHERE singleton")
-            .fetch_one(db)
-            .await
-            .context("missing _pgmold state")?;
-    ensure!(format == 1, "unsupported _pgmold state version {format}");
+    // Finished v1 records no longer need their incompatible index execution steps.
+    let (format, text): (i32, Option<String>) = sqlx::query_as(
+        "SELECT format, CASE
+            WHEN format=2 THEN state
+            WHEN format=1 AND state->>'phase' IN ('cleaned','rolled_back')
+                THEN jsonb_set(state, '{plan,indexes}', '[]')
+         END::text FROM _pgmold.migration WHERE singleton",
+    )
+    .fetch_one(db)
+    .await
+    .context("missing _pgmold state")?;
+    ensure!(
+        matches!(format, 1 | 2),
+        "unsupported _pgmold state version {format}"
+    );
+    let text = text
+        .context("finish the active migration with the previous pgmold build before upgrading")?;
     Ok(Some(
         serde_json::from_str(&text).context("invalid _pgmold state")?,
     ))
@@ -217,10 +272,23 @@ pub async fn status(connection: &PgConnection) -> Result<Value> {
     let mut db = session(connection, false).await?;
     Ok(match load(&mut db).await? {
         Some(state) => {
-            if matches!(state.phase.as_str(), "ready" | "completed") {
-                state.check_roles(&mut db).await?;
+            let mut report = state.report();
+            if state.active() {
+                let check = async {
+                    state.ensure_supported()?;
+                    if state.phase.visible() {
+                        state.check_roles(&mut db).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                if let Err(err) = check {
+                    report["search_path"] = Value::Null;
+                    report["next"] = json!([]);
+                    report["error"] = json!(err.to_string());
+                }
             }
-            state.report()
+            report
         }
         None => json!({"phase":"idle","next":["start"]}),
     })

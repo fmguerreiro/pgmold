@@ -1,9 +1,54 @@
 use anyhow::{bail, ensure, Context as _, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sqlx::{PgConnection, Row};
 
-use super::{q, qi, Context, IndexStep, Plan};
+use super::{q, qi, Context, Plan};
 use crate::diff::MigrationOp;
 use crate::model::{Index, IndexType, QualifiedName};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct IndexStep {
+    schema: String,
+    table: String,
+    pub(super) name: String,
+    drop_sql: String,
+    action: IndexAction,
+}
+
+#[derive(Serialize, Deserialize)]
+enum IndexAction {
+    Build {
+        create: String,
+        expected: Index,
+        oid: Option<i64>,
+    },
+    Drop {
+        oid: i64,
+        definition: String,
+    },
+}
+
+impl IndexStep {
+    pub(super) fn is_build(&self) -> bool {
+        matches!(self.action, IndexAction::Build { .. })
+    }
+
+    pub(super) fn oid(&self) -> Option<i64> {
+        match &self.action {
+            IndexAction::Build { oid, .. } => *oid,
+            IndexAction::Drop { oid, .. } => Some(*oid),
+        }
+    }
+
+    pub(super) fn preview(&self) -> Value {
+        let create = match &self.action {
+            IndexAction::Build { create, .. } => Some(create),
+            IndexAction::Drop { .. } => None,
+        };
+        json!({ "name": self.name, "create": create, "drop_sql": self.drop_sql })
+    }
+}
 
 struct Existing {
     oid: i64,
@@ -139,16 +184,19 @@ pub(super) fn build(table: &QualifiedName, index: &Index) -> Result<IndexStep> {
         schema: table.schema.clone(),
         table: table.name.clone(),
         name: index.name.clone(),
-        create: Some(create),
         drop_sql: format!("DROP INDEX CONCURRENTLY {}", q(&table.schema, &index.name)),
-        oid: None,
-        definition: serde_json::to_string(index)?,
+        action: IndexAction::Build {
+            create,
+            expected: index.clone(),
+            oid: None,
+        },
     })
 }
 
 pub(super) async fn run(db: &mut PgConnection, step: &mut IndexStep) -> Result<()> {
-    let Some(create) = &step.create else {
-        return drop_owned(db, step).await;
+    let create = match &step.action {
+        IndexAction::Build { create, .. } => create,
+        IndexAction::Drop { .. } => return drop_owned(db, step).await,
     };
     let found = match existing(db, &step.schema, &step.name).await? {
         Some(index) => index,
@@ -172,9 +220,11 @@ pub(super) async fn reconcile(db: &mut PgConnection, step: &mut IndexStep) -> Re
 }
 
 fn record_build(step: &mut IndexStep, found: Existing) -> Result<()> {
-    let expected: Index = serde_json::from_str(&step.definition)?;
+    let IndexAction::Build { expected, oid, .. } = &mut step.action else {
+        bail!("cannot reconcile a drop as an index build");
+    };
     ensure!(
-        matches_build(&found, &step.table, &expected),
+        matches_build(&found, &step.table, expected),
         "index {} has a different definition; refusing to modify it",
         q(&step.schema, &step.name)
     );
@@ -183,7 +233,7 @@ fn record_build(step: &mut IndexStep, found: Existing) -> Result<()> {
         "index {} is invalid or incomplete; inspect it and remove it manually before retrying",
         q(&step.schema, &step.name)
     );
-    step.oid = Some(found.oid);
+    *oid = Some(found.oid);
     Ok(())
 }
 
@@ -193,21 +243,16 @@ pub(super) async fn drop_owned(db: &mut PgConnection, step: &IndexStep) -> Resul
     };
     // An interrupted concurrent drop can leave our index invalid.
     ensure!(
-        Some(found.oid) == step.oid
+        Some(found.oid) == step.oid()
             && found.table == step.table
             && !found.constraint
             && !found.replica_identity,
         "cannot verify ownership of index {}; inspect it before retrying",
         q(&step.schema, &step.name)
     );
-    let matches = if step.create.is_some() {
-        matches_build(
-            &found,
-            &step.table,
-            &serde_json::from_str(&step.definition)?,
-        )
-    } else {
-        found.definition == step.definition
+    let matches = match &step.action {
+        IndexAction::Build { expected, .. } => matches_build(&found, &step.table, expected),
+        IndexAction::Drop { definition, .. } => found.definition == *definition,
     };
     ensure!(
         matches,
@@ -253,15 +298,14 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
         "index renames cannot be mixed with builds or drops"
     );
     let mut plan = Plan {
-        kind: "index".into(),
+        kind: super::Kind::Index,
         schema: table.schema.clone(),
         table: table.name.clone(),
         rollback_until: if drops.is_empty() {
-            "complete"
+            super::RollbackUntil::Complete
         } else {
-            "start"
-        }
-        .into(),
+            super::RollbackUntil::Start
+        },
         ..Default::default()
     };
     let mut drop_steps = Vec::new();
@@ -278,10 +322,11 @@ pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
             schema: table.schema.clone(),
             table: table.name.clone(),
             name: name.clone(),
-            create: None,
             drop_sql: format!("DROP INDEX CONCURRENTLY {}", q(&table.schema, name)),
-            oid: Some(found.oid),
-            definition: found.definition,
+            action: IndexAction::Drop {
+                oid: found.oid,
+                definition: found.definition,
+            },
         });
     }
     for (n, index) in adds.iter().enumerate() {

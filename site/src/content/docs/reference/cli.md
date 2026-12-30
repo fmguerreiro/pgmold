@@ -58,7 +58,7 @@ pgmold apply -s sql:schema.sql -d postgres://localhost/mydb
 
 ## pgmold online
 
-Run an opt-in online migration on PostgreSQL 15 or later. The operator must be trusted to run DDL and supply SQL expressions. Preview and start accept one supported change family on one ordinary, unpartitioned, non-inherited table; unsupported combinations and dependencies fail rather than falling back to ordinary apply. Upgrade or disable older migration jobs that do not take pgmold's lock, and stop independent DDL against affected objects during the migration.
+Run an opt-in online migration on PostgreSQL 15 or later. Default builds support column renames. Other change families require a build with the nondefault `experimental-online` Cargo feature, for example `cargo install pgmold --features experimental-online`. Finish existing pre-release migrations before updating to a build with the new state format. The operator must be trusted to run DDL and supply SQL expressions. Preview and start accept one supported change family on one ordinary, unpartitioned, non-inherited table; unsupported combinations and dependencies fail rather than falling back to ordinary apply. Upgrade or disable older migration jobs that do not take pgmold's lock, and stop independent DDL against affected objects during the migration.
 
 For a column rename, put the target shape in `schema.sql`, including any supported dependent policy changes:
 
@@ -71,7 +71,7 @@ pgmold online start -s sql:schema.sql \
 pgmold online status --json
 ```
 
-Review the preview before starting. Start advances to `ready` when copying, index building and validation succeed. Save the ID from the output or status. For a view-based migration, reconnect new application pools using the returned `search_path`; use unqualified table names so they resolve through the versioned view. Verify grants and row-level security for each application role. Existing connections, prepared statements and schema-qualified queries do not automatically switch. In a rename, old and new names address the same physical column; its physical name changes only on completion.
+Review the preview before starting; it omits internal metadata. Start advances to `ready` when copying, index building and validation succeed. Save the ID from the output or status. For a view-based migration, reconnect new application pools using the returned `search_path`; use unqualified table names so they resolve through the versioned view. Verify grants and row-level security for each application role. Existing connections, prepared statements and schema-qualified queries do not automatically switch. In a rename, old and new names address the same physical column; its physical name changes only on completion.
 
 Use explicit columns for `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `RETURNING`. A role's view projects only columns it can read. Do not rely on `SELECT *`, positional inserts or column order: copies add internal columns and a converted column moves to the end of the table. Test the application's queries against the view before deploying. Use direct or session-pooled connections for pgmold so its advisory lock stays on one database session.
 
@@ -92,7 +92,7 @@ The ordinary plan should be empty. `--drained` is the operator's confirmation; p
 
 ### Supported changes
 
-All rows require PostgreSQL 15 or later and use the lock timeout below. The preview is authoritative for a particular schema; existing dependencies and privileges can further restrict these forms.
+All rows require PostgreSQL 15 or later and use the lock timeout below. Only column renames are supported in default builds; all other changes listed require `experimental-online`. The preview is authoritative for a particular schema; existing dependencies and privileges can further restrict these forms.
 
 | Change | Application and schema prerequisites | Last safe rollback point |
 |--------|--------------------------------------|--------------------------|
@@ -110,7 +110,7 @@ For a required column, use a non-null string, numeric or boolean literal, option
 
 ### Options
 
-`plan --zero-downtime` and `online start` accept `-s, --schema <SOURCE>` (repeatable), `-d, --database <URL>` (or `PGMOLD_DATABASE_URL`), `--target-schemas <LIST>`, and the following:
+`plan --zero-downtime` and `online start` accept `-s, --schema <SOURCE>` (repeatable), `-d, --database <URL>` (or `PGMOLD_DATABASE_URL`), `--target-schemas <LIST>`, and the following. Conversion, population and batch options require `experimental-online`.
 
 | Flag | Description |
 |------|-------------|
@@ -130,7 +130,7 @@ The timeout bounds individual PostgreSQL lock waits, not total migration duratio
 
 ### Interrupted migrations
 
-Use `pgmold online status --json` to inspect the current ID, phase, next action, copied row count and view `search_path`. If start or a response was interrupted, inspect status before retrying; resume in-progress copying, indexing or validation with `pgmold online resume --id "$ID" --json`. If rollback is interrupted, repeat the rollback command. Completion, cleanup and rollback can be repeated after a lost acknowledgment; stale IDs and incompatible phases are rejected.
+Use `pgmold online status` or `pgmold online status --json` to inspect the current ID, phase, next action, copied row count and view `search_path`. If a role check fails, status still returns the ID and an error, but no `search_path` or next action. If start or a response was interrupted, inspect status before retrying; resume in-progress copying, indexing or validation with `pgmold online resume --id "$ID" --json`. If rollback is interrupted, repeat the rollback command. Completion, cleanup and rollback can be repeated after a lost acknowledgment; stale IDs and incompatible phases are rejected.
 
 If validation fails, repair the data and resume, or roll back if the operation still permits it. A failed concurrent index build may leave an invalid index: inspect it, establish that it belongs to this migration, remove it manually, and resume. If pgmold reports unexpected catalog changes or an object collision, stop and investigate rather than deleting unknown objects or editing `_pgmold` metadata. Rollback after `ready` is not available for a required-column addition, and rollback is unavailable for an index drop after start.
 

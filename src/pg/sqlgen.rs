@@ -1169,7 +1169,7 @@ fn format_column(column: &Column) -> String {
     parts.join(" ")
 }
 
-fn format_pg_type(pg_type: &PgType) -> String {
+pub(crate) fn format_pg_type(pg_type: &PgType) -> String {
     match pg_type {
         PgType::Integer => "INTEGER".to_string(),
         PgType::BigInt => "BIGINT".to_string(),

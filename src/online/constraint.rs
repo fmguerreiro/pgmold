@@ -8,8 +8,8 @@ use crate::model::QualifiedName;
 
 pub(super) async fn plan(ctx: &mut Context<'_>) -> Result<Plan> {
     let mut result = Plan {
-        kind: "constraint".into(),
-        rollback_until: "complete".into(),
+        kind: super::Kind::Constraint,
+        rollback_until: super::RollbackUntil::Complete,
         ..Default::default()
     };
     let mut table: Option<&QualifiedName> = None;

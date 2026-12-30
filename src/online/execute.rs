@@ -1,7 +1,7 @@
 use super::{
     index,
-    state::{self, State},
-    Session,
+    state::{self, Phase, State},
+    Kind, Session,
 };
 use crate::pg::connection::PgConnection;
 use anyhow::{bail, ensure, Context, Result};
@@ -65,11 +65,11 @@ impl State {
         Ok(can_lock)
     }
 
-    async fn checkpoint(&mut self, db: &mut Session, phase: &str) -> Result<()> {
-        if matches!(phase, "ready" | "completed") {
+    async fn checkpoint(&mut self, db: &mut Session, phase: Phase) -> Result<()> {
+        if phase.visible() {
             self.check_roles(db).await?;
         }
-        self.phase = phase.into();
+        self.phase = phase;
         if self.active() {
             self.catalog = self.snapshot(db).await?;
         } else {
@@ -88,14 +88,14 @@ impl State {
         self.check_table_identity(&mut tx).await?;
         statements(&mut tx, &self.plan.install).await?;
         let phase = if self.plan.batch.is_some() {
-            "copying"
+            Phase::Copying
         } else if !self.plan.indexes.is_empty() {
-            "indexing"
+            Phase::Indexing
         } else if !self.plan.validate.is_empty() {
-            "validating"
+            Phase::Validating
         } else {
             statements(&mut tx, &self.plan.expose).await?;
-            "ready"
+            Phase::Ready
         };
         self.check_table_identity(&mut tx).await?;
         self.checkpoint(&mut tx, phase).await?;
@@ -121,9 +121,9 @@ impl State {
             if count == 0 {
                 self.check_catalog(&mut tx).await?;
                 let next = if self.plan.indexes.is_empty() {
-                    "validating"
+                    Phase::Validating
                 } else {
-                    "indexing"
+                    Phase::Indexing
                 };
                 self.checkpoint(&mut tx, next).await?;
                 tx.commit().await?;
@@ -160,19 +160,19 @@ impl State {
             index::run(db, step).await?;
             self.check_catalog(db).await?;
             self.cursor += 1;
-            self.checkpoint(db, "indexing").await?;
+            self.checkpoint(db, Phase::Indexing).await?;
         }
-        self.checkpoint(db, "validating").await
+        self.checkpoint(db, Phase::Validating).await
     }
 
     pub async fn advance(&mut self, db: &mut Session) -> Result<()> {
-        if self.phase == "copying" {
+        if self.phase == Phase::Copying {
             self.copy(db).await?;
         }
-        if self.phase == "indexing" {
+        if self.phase == Phase::Indexing {
             self.indexes(db).await?;
         }
-        if self.phase == "validating" {
+        if self.phase == Phase::Validating {
             let mut tx = db.begin().await?;
             self.check_catalog(&mut tx).await?;
             if let Err(err) = statements(&mut tx, &self.plan.validate).await {
@@ -184,7 +184,7 @@ impl State {
                 );
             }
             statements(&mut tx, &self.plan.expose).await?;
-            self.checkpoint(&mut tx, "ready").await?;
+            self.checkpoint(&mut tx, Phase::Ready).await?;
             tx.commit().await?;
         }
         Ok(())
@@ -192,40 +192,40 @@ impl State {
 
     async fn rollback(&mut self, db: &mut Session) -> Result<()> {
         ensure!(self.can_rollback(), "rollback is no longer safe");
-        if !self.plan.indexes.is_empty() && self.phase != "copying" {
-            if self.phase != "rolling_back" {
+        if !self.plan.indexes.is_empty() && self.phase != Phase::Copying {
+            if self.phase != Phase::RollingBack {
                 // Include a possible build committed immediately before disconnect.
                 if let Some(step) = self.plan.indexes.get_mut(self.cursor) {
                     index::reconcile(db, step).await?;
-                    self.cursor += usize::from(step.oid.is_some());
+                    self.cursor += usize::from(step.oid().is_some());
                 }
-                self.checkpoint(db, "rolling_back").await?;
+                self.checkpoint(db, Phase::RollingBack).await?;
             }
             while self.cursor > 0 {
                 index::drop_owned(db, &self.plan.indexes[self.cursor - 1]).await?;
                 self.check_catalog(db).await?;
                 self.cursor -= 1;
-                self.checkpoint(db, "rolling_back").await?;
+                self.checkpoint(db, Phase::RollingBack).await?;
             }
         }
-        self.finish(db, "rolled_back").await
+        self.finish(db, Phase::RolledBack).await
     }
 
-    async fn finish(&mut self, db: &mut Session, next: &str) -> Result<()> {
+    async fn finish(&mut self, db: &mut Session, next: Phase) -> Result<()> {
         let mut tx = db.begin().await?;
         let (sql, changes_table) = match next {
-            "completed" => (&self.plan.complete, self.plan.kind != "index"),
-            "rolled_back" => (
+            Phase::Completed => (&self.plan.complete, self.plan.kind != Kind::Index),
+            Phase::RolledBack => (
                 &self.plan.rollback,
                 matches!(
-                    self.plan.kind.as_str(),
-                    "constraint" | "convert" | "required"
+                    self.plan.kind,
+                    Kind::Constraint | Kind::Convert | Kind::Required
                 ),
             ),
-            "cleaned" => (&self.plan.cleanup, false),
+            Phase::Cleaned => (&self.plan.cleanup, false),
             _ => unreachable!(),
         };
-        if next != "completed" && !sql.is_empty() {
+        if next != Phase::Completed && !sql.is_empty() {
             // Acquire the state-table lock without changing the catalog fingerprint.
             state::mark_activity(&mut tx, true).await?;
         }
@@ -236,7 +236,7 @@ impl State {
         }
         statements(&mut tx, sql).await?;
         if changes_table && !prelocked {
-            if self.plan.kind == "rename" {
+            if self.plan.kind.family() == Kind::Rename {
                 // The rename must hold an exclusive lock on the original table.
                 let locked: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT FROM pg_locks
@@ -255,7 +255,7 @@ impl State {
                 self.check_table_identity(&mut tx).await?;
             }
         }
-        if next != "completed" {
+        if next != Phase::Completed {
             state::mark_activity(&mut tx, false).await?;
         }
         self.checkpoint(&mut tx, next).await?;
@@ -273,6 +273,7 @@ pub async fn action(
     let mut db = state::session(connection, true).await?;
     let mut state = state::load(&mut db).await?.context("no online migration")?;
     ensure!(state.id == id, "stale migration ID; check online status");
+    state.ensure_supported()?;
     ensure!(
         drained || action == "resume",
         "confirm clients have left the old interface with --drained"
@@ -281,13 +282,15 @@ pub async fn action(
     if state.active() {
         state.check_catalog(&mut db).await?;
     }
-    match (action, state.phase.as_str()) {
-        ("complete", "completed") | ("cleanup", "cleaned") | ("rollback", "rolled_back") => (),
-        ("resume", "copying" | "indexing" | "validating" | "ready") => {
+    match (action, state.phase) {
+        ("complete", Phase::Completed)
+        | ("cleanup", Phase::Cleaned)
+        | ("rollback", Phase::RolledBack) => (),
+        ("resume", Phase::Copying | Phase::Indexing | Phase::Validating | Phase::Ready) => {
             state.advance(&mut db).await?
         }
-        ("complete", "ready") => state.finish(&mut db, "completed").await?,
-        ("cleanup", "completed") => state.finish(&mut db, "cleaned").await?,
+        ("complete", Phase::Ready) => state.finish(&mut db, Phase::Completed).await?,
+        ("cleanup", Phase::Completed) => state.finish(&mut db, Phase::Cleaned).await?,
         ("rollback", _) => state.rollback(&mut db).await?,
         _ => bail!(
             "cannot {action} during {}; check online status",
