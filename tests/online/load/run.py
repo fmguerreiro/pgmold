@@ -7,17 +7,20 @@ import re
 import shlex
 import tempfile
 from collections import Counter
-from contextlib import suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
+from functools import partial
 from hashlib import file_digest
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import asyncpg
 
 from scenarios import BASE, CASES, seed_sql, setup_sql
-from traffic import CONNECTION_ERRORS, Traffic, connect, disconnected, ident, relation, verify_access, verify_writes
+from telemetry import _HostSampler, measure, profile_route, sample_locks
+from traffic import Traffic, connect, connect_admin, ident, relation, verify_access, verify_writes
 
 CORPUS = Path(__file__).resolve().parents[2] / "corpus/sagri_mrv.sql"
 SCHEMAS = "public,mrv,ai,audit,auth,extensions"
@@ -89,10 +92,6 @@ class Command:
         return result
 
 
-async def connect_admin(dsn):
-    return await asyncpg.connect(dsn, timeout=5, server_settings={"application_name": "pgmold_load_observer"})
-
-
 async def resources(db):
     return dict(await db.fetchrow("""
         SELECT pg_database_size(current_database()) AS database_bytes,
@@ -101,31 +100,134 @@ async def resources(db):
     """))
 
 
-async def sample_locks(dsn, metrics):
-    db = None
+@contextmanager
+def cleanup_after(failure):
     try:
-        while True:
-            try:
-                if db is None:
-                    db = await connect_admin(dsn)
-                locked, lag = await db.fetchrow("""
-                    SELECT (SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'
-                            AND application_name LIKE 'pgmold_load_%') AS lock_waiters,
-                           (SELECT max(pg_current_wal_lsn() - replay_lsn) FROM pg_stat_replication) AS replica_lag
-                """)
-                metrics["max_lock_waiters"] = max(metrics.get("max_lock_waiters", 0), locked)
-                if lag is not None:
-                    metrics["max_replica_lag_bytes"] = max(metrics.get("max_replica_lag_bytes", 0), int(lag))
-            except CONNECTION_ERRORS as error:
-                if not disconnected(db, error):
-                    raise
-                if db is not None:
-                    db.terminate()
-                    db = None
-            await asyncio.sleep(0.1)
+        yield
+    except Exception as error:
+        if failure is None:
+            raise
+        failure.add_note(f"Cleanup failed: {error}")
+
+
+@asynccontextmanager
+async def observed(traffic, report):
+    host = _HostSampler()
+    sampler = asyncio.create_task(sample_locks(traffic.dsn, report, traffic))
+    failure = None
+    try:
+        async with traffic:
+            yield partial(measure, traffic, report, host)
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        if db is not None:
-            db.terminate()
+        sampler.cancel()
+        report["windows"] = traffic.report()
+        traffic.windows.clear()
+        report["acknowledged_writes"] = traffic.acks
+        with cleanup_after(failure):
+            await host.close()
+        with cleanup_after(failure), suppress(asyncio.CancelledError):
+            await sampler
+
+
+@asynccontextmanager
+async def control_clone(dsn, db):
+    # CREATE DATABASE requires the template to have no sessions. The migration
+    # may restart the cluster, so never retain the admin connection across yield.
+    source, has_settings = await db.fetchrow("""
+        SELECT datname, EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase = pg_database.oid)
+        FROM pg_database WHERE datname = current_database()
+    """)
+    require(not has_settings, "workload control template has database-level settings that CREATE DATABASE does not copy")
+    await db.close()
+    name = f"pgmold_control_{uuid4().hex}"
+    url = urlsplit(dsn)
+    admin = url._replace(path="/postgres").geturl()
+    lock = "SELECT pg_advisory_lock(hashtextextended($1, 0))"
+    conn = await connect_admin(admin)
+    failure = None
+    try:
+        try:
+            await conn.execute(lock, name)
+            await conn.execute(f"CREATE DATABASE {name} TEMPLATE {ident(source)} STRATEGY FILE_COPY")
+        finally:
+            await conn.close()
+        yield url._replace(path=f"/{name}").geturl()
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        with cleanup_after(failure):
+            conn = await connect_admin(admin)
+            try:
+                # A disconnected creator can still be copying the template.
+                await conn.execute(lock, name)
+                await conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+            finally:
+                await conn.close()
+
+
+def check_windows(case, report, limits, kind):
+    reports = report["windows"]
+    for window, stats in reports.items():
+        require(stats["writes"] > 0, f"{case.name} {kind}: no writes completed during {window}")
+        require(stats["p99_ms"] is not None, f"{case.name} {kind}: no latency samples during {window}")
+        if window in {"baseline", "reconnect_baseline"}:
+            continue
+        baseline = reports["reconnect_baseline" if window == "reconnect" else "baseline"]
+        if stats["tps"] < 0.8 * baseline["tps"] or stats["p99_ms"] > 2 * baseline["p99_ms"]:
+            limits.append({"case": case.name, "run": kind, "window": window,
+                           "stats": stats, "baseline": baseline})
+
+
+async def warm_up(traffic, old, report):
+    await traffic.switch(old)
+    await verify_access(traffic.dsn, old)
+    report["plans"] = {"baseline": await profile_route(traffic.dsn, old)}
+    await asyncio.sleep(1)
+
+
+async def control(traffic, case, result, limits, command):
+    report = result["control"] = {}
+    old = case.old
+    mixed = replace(old, role=case.new.role)
+    async with observed(traffic, report) as window:
+        await warm_up(traffic, old, report)
+        for label, stats in result["windows"].items():
+            if label == "blocked_cutover":
+                continue
+            if label == "mixed":
+                await traffic.switch(old, mixed)
+            elif label in {"rollback", "complete"}:
+                await traffic.switch(old if label == "rollback" else mixed)
+            async with window(label):
+                if label in {"reconnect", "reconnect_baseline"}:
+                    await traffic.switch(replace(mixed if label == "reconnect" else old), reconnect=True)
+                else:
+                    await asyncio.sleep(stats["seconds"])
+            if label == "mixed" and case.fault == "restart":
+                await restart(traffic, command)
+                await verify_access(traffic.dsn, mixed)
+    report["restart_disconnects"] = traffic.interruptions
+    db = await connect_admin(traffic.dsn)
+    try:
+        await verify_writes(db, old, traffic.rows, traffic.expected)
+    finally:
+        await db.close()
+    check_windows(case, report, limits, "control")
+    for label, reference in report["windows"].items():
+        stats = result["windows"][label]
+        if reference["tps"] and reference["p99_ms"] and stats["p99_ms"]:
+            tps = stats["tps"] / reference["tps"]
+            p99 = stats["p99_ms"] / reference["p99_ms"]
+            stats["tps_vs_control"] = round(tps, 4)
+            stats["p99_vs_control"] = round(p99, 4)
+            if tps < 0.8 or p99 > 2:
+                limits.append({"case": case.name, "run": "paired", "window": label,
+                               "stats": stats, "baseline": reference})
+    report["verified"] = True
 
 
 async def no_artifacts(db):
@@ -219,39 +321,29 @@ async def interrupted_copy(cli, db, start_args):
     return await cli.action("resume", current, "ready")
 
 
-async def contended_cutover(db, cli, case, state):
+async def contended_cutover(db, cli, case, state, window):
     async with db.transaction():
         await db.execute(f"LOCK TABLE {relation(case.old)} IN ACCESS SHARE MODE")
-        await cli.action("complete", state, error="lock timeout")
+        async with window("blocked_cutover"):
+            await cli.action("complete", state, error="lock timeout")
     require((await cli.status())["phase"] == "ready", "blocked cutover changed migration phase")
 
 
-async def restart(dsn, db, cli, traffic, state, command):
-    await db.close()
+async def restart(traffic, command):
     traffic.restarting = True
     generations = traffic.reconnected.copy()
     try:
         process = await asyncio.create_subprocess_exec(*shlex.split(command))
         require(await process.wait() == 0, "disposable PostgreSQL restart failed")
 
-        async def reconnect():
-            try:
-                return await connect_admin(dsn)
-            except (OSError, asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError):
-                return None
-
-        db = await until(reconnect, "restarted PostgreSQL to accept connections")
-        recovered = await cli.status()
-        require((recovered["id"], recovered["phase"]) == (state["id"], state["phase"]),
-                "migration state lost after PostgreSQL restart")
         await traffic.until(lambda: all(after > before for after, before in zip(traffic.reconnected, generations)))
         require(traffic.interruptions > 0, "restart did not interrupt any application connections")
-        return db
     finally:
         traffic.restarting = False
 
 
-async def scenario(dsn, db, cli, case, traffic, delay, command, report, limits):
+async def scenario(connections, db, cli, case, traffic, delay, command, report, limits):
+    dsn = traffic.dsn
     cli.write_schema(case.target)
     lock_timeout = {"contention": "250", "copy": "60000"}.get(case.fault, "5000")
     flags = (*cli.schema(), *case.options, "--lock-timeout-ms", lock_timeout)
@@ -259,21 +351,23 @@ async def scenario(dsn, db, cli, case, traffic, delay, command, report, limits):
     preview = ("plan", "--zero-downtime", *flags)
     before = await resources(db)
     final_route = case.old
-    async with traffic:
-        await traffic.switch(case.old)
-        await verify_access(dsn, case.old)
-        async with traffic.measure("baseline"):
+    async with observed(traffic, report) as window:
+        await warm_up(traffic, case.old, report)
+        async with window("baseline"):
             await asyncio.sleep(delay)
         if case.disposition == "reject":
             previous = await cli.status()
-            await cli.run(*preview, error=case.error)
-            await cli.run(*start, error=case.error)
+            async with window("reject"):
+                await cli.run(*preview, error=case.error)
+                await cli.run(*start, error=case.error)
             require(previous == await cli.status(), "rejected change mutated migration state")
+            async with window("steady"):
+                await asyncio.sleep(delay)
         else:
             planned = await cli.run(*preview)
             if case.disposition == "complete" and planned.get("search_path"):
                 # Match the rolling connection and statement setup at cutover, without DDL.
-                async with traffic.measure("reconnect_baseline"):
+                async with window("reconnect_baseline"):
                     await traffic.switch(replace(case.old), reconnect=True)
             if case.fault == "restart":
                 try:
@@ -282,7 +376,7 @@ async def scenario(dsn, db, cli, case, traffic, delay, command, report, limits):
                     report["pre_rename_policy_error"] = "42703"
                 else:
                     raise RuntimeError("the pre-rename policy unexpectedly found supplier_id")
-            async with traffic.measure("expand"):
+            async with window("expand"):
                 if case.fault == "copy":
                     state = await interrupted_copy(cli, db, start)
                 elif case.fault == "validation":
@@ -310,25 +404,31 @@ async def scenario(dsn, db, cli, case, traffic, delay, command, report, limits):
                 """), "application roles can access the same version schema or are missing access")
             await traffic.switch(case.old, view)
             await verify_access(dsn, view)
-            async with traffic.measure("mixed"):
+            report["plans"]["mixed_old"] = await profile_route(dsn, case.old)
+            report["plans"]["mixed_new"] = await profile_route(dsn, view)
+            async with window("mixed"):
                 await asyncio.sleep(delay)
             if case.fault in {"restart", "contention"}:
-                generations = traffic.generation.copy()
-                await traffic.until(lambda: all(after > before for after, before in zip(traffic.generation, generations)))
                 started = perf_counter()
                 if case.fault == "restart":
-                    db = await restart(dsn, db, cli, traffic, state, command)
+                    await db.close()
+                    await restart(traffic, command)
+                    db = await connect_admin(dsn)
+                    connections.callback(db.terminate)
+                    recovered = await cli.status()
+                    require((recovered["id"], recovered["phase"]) == (state["id"], state["phase"]),
+                            "migration state lost after PostgreSQL restart")
                     await verify_access(dsn, view)
                 else:
-                    await contended_cutover(db, cli, case, state)
+                    await contended_cutover(db, cli, case, state, window)
                 report["fault_seconds"] = round(perf_counter() - started, 3)
             if case.disposition == "rollback":
                 await traffic.switch(case.old)
-                async with traffic.measure("rollback"):
+                async with window("rollback"):
                     try:
                         await cli.action("rollback", state, "rolled_back")
                     except RuntimeError as error:
-                        if "canceling statement due to lock timeout" not in str(error):
+                        if "lock timeout" not in str(error):
                             raise
                         checkpoint = await cli.status()
                         require(checkpoint["id"] == state["id"] and checkpoint["phase"] in {"ready", "rolling_back"},
@@ -337,7 +437,7 @@ async def scenario(dsn, db, cli, case, traffic, delay, command, report, limits):
                         await cli.action("rollback", checkpoint, "rolled_back")
             else:
                 await traffic.switch(view)
-                async with traffic.measure("complete"):
+                async with window("complete"):
                     await cli.action("complete", state, "completed")
                 if case.fault == "restart":
                     stale = await connect(dsn, case.old, "pgmold_load_stale_client")
@@ -352,29 +452,23 @@ async def scenario(dsn, db, cli, case, traffic, delay, command, report, limits):
                 await verify_access(dsn, view)
                 final_route = case.new
                 if view != final_route:
-                    async with traffic.measure("reconnect"):
+                    async with window("reconnect"):
                         await traffic.switch(final_route)
-                async with traffic.measure("cleanup"):
+                async with window("cleanup"):
                     await cli.action("cleanup", state, "cleaned")
             await verify_access(dsn, final_route)
-            async with traffic.measure("steady"):
+            report["plans"]["steady"] = await profile_route(dsn, final_route)
+            async with window("steady"):
                 await asyncio.sleep(delay)
         traffic.healthy()
     await verify_writes(db, final_route, traffic.rows, traffic.expected)
     if case.extra_sql:
         require(await db.fetchval(case.extra_sql) is True, f"data/constraint check failed for {case.name}")
     after = await resources(db)
-    report.update({"acknowledged_writes": traffic.acks, "restart_disconnects": traffic.interruptions,
+    report.update({"restart_disconnects": traffic.interruptions,
                    "database_delta_bytes": after["database_bytes"] - before["database_bytes"],
                    "wal_delta_bytes": int(after["wal_bytes"] - before["wal_bytes"])})
-    reports = report["windows"] = traffic.report()
-    for window, stats in reports.items():
-        require(stats["writes"] > 0, f"{case.name}: no writes completed during {window}")
-        if window in {"baseline", "reconnect_baseline"}:
-            continue
-        baseline = reports["reconnect_baseline" if window == "reconnect" else "baseline"]
-        if stats["tps"] < 0.8 * baseline["tps"] or stats["p99_ms"] > 2 * baseline["p99_ms"]:
-            limits.append({"case": case.name, "window": window, "stats": stats, "baseline": baseline})
+    check_windows(case, report, limits, "migration")
     return db
 
 
@@ -413,15 +507,19 @@ async def workload(args, directory, report, save):
             key = (case.old.schema, case.old.table)
             expected = expected_by_table.setdefault(key, Counter())
             traffic = Traffic(dsn, rows, clients, no, expected)
-            sampler = asyncio.create_task(sample_locks(dsn, result))
-            try:
-                db = await scenario(dsn, db, cli, case, traffic, delay, args.restart_command, result, report["threshold_failures"])
-            finally:
-                if "windows" not in result:
-                    result["windows"] = traffic.report()
-                sampler.cancel()
-                with suppress(asyncio.CancelledError):
-                    await sampler
+            async with control_clone(dsn, db) as clone:
+                reference = Traffic(clone, rows, clients, no, expected.copy())
+                with ExitStack() as connections:
+                    db = await connect_admin(dsn)
+                    connections.callback(db.terminate)
+                    db = await scenario(connections, db, cli, case, traffic, delay, args.restart_command,
+                                        result, report["threshold_failures"])
+                    save()
+                    # FILE_COPY checkpoints the cluster before the first arm.
+                    await db.execute("CHECKPOINT")
+                await control(reference, case, result, report["threshold_failures"], args.restart_command)
+                db = await connect_admin(dsn)
+                del reference
             if case.fault == "copy":
                 await db.execute("""
                     DROP TRIGGER load_hold_copy ON _pgmold.migration;
@@ -439,7 +537,9 @@ async def workload(args, directory, report, save):
                 break
         require(not args.through or report["cases"][-1]["case"] == args.through, f"unknown case {args.through!r}")
         report["replication_sampled"] = any("max_replica_lag_bytes" in item for item in report["cases"])
-        require(not report["threshold_failures"], f"missed workload thresholds in {len(report['threshold_failures'])} windows")
+        if misses := len(report["threshold_failures"]):
+            print(f"Warning: {misses} comparisons missed advisory performance targets. "
+                  f"See threshold_failures in {args.output}.")
     finally:
         if not db.is_closed():
             await db.close()

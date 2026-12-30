@@ -1,5 +1,4 @@
 import asyncio
-import math
 import random
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -39,20 +38,43 @@ def target_columns(route):
     return "id", "visits"
 
 
+def statements(route):
+    table = ident(route.table)
+    key, visits = target_columns(route)
+    row_key = corpus_key("request.row_id") if route.corpus else "request.row_id"
+    point_key = corpus_key("$1::bigint") if route.corpus else "$1"
+    update = (f"c_0412 = jsonb_set(coalesce(c_0412, '{{}}'), '{{visits}}', to_jsonb({visits} + 1))"
+              if route.corpus else f"visits = t.visits + 1 {route.write_extra}")
+    read = f"SELECT {visits} FROM {table} WHERE {key} = {point_key}"
+    write = f"""
+        WITH request AS (
+            INSERT INTO load_receipts.requests (request, row_id) VALUES ($1, $2)
+            ON CONFLICT (request) DO NOTHING RETURNING row_id
+        ), changed AS (
+            UPDATE {table} t SET {update}
+            FROM request WHERE t.{key} = {row_key} RETURNING 1
+        )
+        SELECT EXISTS (SELECT FROM request), EXISTS (SELECT FROM changed)
+    """
+    return read, write
+
+
 class Samples:
     def __init__(self):
-        self.latency = Counter()
-        self.seconds = 0
+        self.latency_us = Counter()
+        self.crossing = 0
+        self.start = self.last_completion = self.last_write = perf_counter()
+        self.end = None
+        self.max_gap = self.max_write_gap = 0
         self.operations = 0
         self.writes = 0
 
     def p99_ms(self):
-        total = sum(self.latency.values())
-        seen = 0
-        for bucket, count in sorted(self.latency.items()):
-            seen += count
-            if seen * 100 >= 99 * total:
-                return round(1.05**bucket / 1000, 4)
+        rank = (99 * self.latency_us.total() + 99) // 100
+        for us, count in sorted(self.latency_us.items()):
+            rank -= count
+            if rank <= 0:
+                return us / 1000
         return None
 
 
@@ -103,33 +125,43 @@ class Traffic:
         split = len(self.routes) // 2 if new else len(self.routes)
         changed = [(slot, wanted) for slot, route in enumerate(self.routes)
                    if (wanted := old if slot < split else new) != route or reconnect]
-        wave = max(1, len(self.routes) // 4) if any(self.routes) else len(self.routes)
+        wave = max(1, len(self.routes) // 4)
         for start in range(0, len(changed), wave):
             batch = changed[start:start + wave]
             for slot, route in batch:
                 self.routes[slot] = route
             await self.until(lambda: all(self.current[slot] is route for slot, route in batch))
 
+    async def drain_requests(self):
+        before = self.generation.copy()
+        await self.until(lambda: all(now > then for now, then in zip(self.generation, before)))
+
     @asynccontextmanager
     async def measure(self, label):
         self.samples = samples = Samples()
         self.windows.append((label, samples))
-        start = perf_counter()
         try:
-            yield
+            yield samples
         finally:
-            samples.seconds = perf_counter() - start
+            samples.end = perf_counter()
+            samples.max_gap = max(samples.max_gap, samples.end - samples.last_completion)
+            samples.max_write_gap = max(samples.max_write_gap, samples.end - samples.last_write)
             self.samples = None
 
     def report(self):
-        return {
-            label: {
-                "seconds": round(s.seconds, 3), "operations": s.operations,
-                "writes": s.writes, "tps": round(s.operations / s.seconds, 2),
+        windows = {}
+        for label, s in self.windows:
+            duration = s.end - s.start
+            windows[label] = {
+                "seconds": duration, "operations": s.operations,
+                "max_completion_gap_ms": round(s.max_gap * 1000, 3),
+                "max_write_gap_ms": round(s.max_write_gap * 1000, 3),
+                "writes": s.writes,
+                "tps": s.operations / duration,
                 "p99_ms": s.p99_ms(),
+                "boundary_crossing_requests": s.crossing,
             }
-            for label, s in self.windows
-        }
+        return windows
 
     async def client(self, slot):
         rng = random.Random((self.case_no << 16) + slot)
@@ -147,23 +179,9 @@ class Traffic:
                         db = None
                         if route is not None:
                             db = await connect(self.dsn, route, f"pgmold_load_{slot}")
-                            table = ident(route.table)
-                            key, visits = target_columns(route)
-                            row_key = corpus_key("request.row_id") if route.corpus else "request.row_id"
-                            point_key = corpus_key("$1::bigint") if route.corpus else "$1"
-                            update = (f"c_0412 = jsonb_set(coalesce(c_0412, '{{}}'), '{{visits}}', to_jsonb({visits} + 1))"
-                                      if route.corpus else f"visits = t.visits + 1 {route.write_extra}")
-                            write_stmt = await db.prepare(f"""
-                                WITH request AS (
-                                    INSERT INTO load_receipts.requests (request, row_id) VALUES ($1, $2)
-                                    ON CONFLICT (request) DO NOTHING RETURNING row_id
-                                ), changed AS (
-                                    UPDATE {table} t SET {update}
-                                    FROM request WHERE t.{key} = {row_key} RETURNING 1
-                                )
-                                SELECT EXISTS (SELECT FROM request), EXISTS (SELECT FROM changed)
-                            """)
-                            read_stmt = await db.prepare(f"SELECT {visits} FROM {table} WHERE {key} = {point_key}")
+                            read, write_sql = statements(route)
+                            write_stmt = await db.prepare(write_sql)
+                            read_stmt = await db.prepare(read)
                         connected_route = route
                     if db is None:
                         self.current[slot] = None
@@ -194,12 +212,18 @@ class Traffic:
                         self.reconnected[slot] += 1
                     self.generation[slot] += 1
                     if first_window < len(self.windows):
-                        bucket = math.ceil(math.log(max((perf_counter() - start) * 1e6, 1), 1.05))
-                        for i in range(first_window, len(self.windows)):
-                            self.windows[i][1].latency[bucket] += 1
-                    if self.samples is not None:
-                        self.samples.operations += 1
-                        self.samples.writes += write
+                        now = perf_counter()
+                        window = self.windows[first_window][1]
+                        window.latency_us[round((now - start) * 1_000_000)] += 1
+                        window.crossing += start < window.start or window.end is not None
+                        if active := self.samples:
+                            active.max_gap = max(active.max_gap, now - active.last_completion)
+                            active.last_completion = now
+                            active.operations += 1
+                            if write:
+                                active.max_write_gap = max(active.max_write_gap, now - active.last_write)
+                                active.last_write = now
+                                active.writes += 1
                     pending = None
                 except CONNECTION_ERRORS as error:
                     if not self.restarting or not disconnected(db, error):
@@ -218,6 +242,10 @@ class Traffic:
             if db is not None:
                 db.terminate()
             self.current[slot] = None
+
+
+async def connect_admin(dsn):
+    return await asyncpg.connect(dsn, timeout=5, server_settings={"application_name": "pgmold_load_observer"})
 
 
 async def connect(dsn, route, name):

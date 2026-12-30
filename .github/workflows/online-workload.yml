@@ -75,6 +75,8 @@ jobs:
           echo "PostgreSQL did not become ready after $attempt attempts" >&2
           exit 1
       - name: Run workload
+        env:
+          PGMOLD_METRICS_SSH: local
         run: |
           mkdir -p online-workload-reports
           python3 tests/online/load/run.py --tier "$TIER" \
